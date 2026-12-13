@@ -1,0 +1,28 @@
+# Orca Agent - what never goes into git
+#
+# Everything below is either this machine's runtime state or Leon's own material:
+# job briefs and transcripts (runs/), pasted screenshots (attachments/), his local
+# model choice (state.json), logs. The MiMo API key is already outside the repo
+# (%LOCALAPPDATA%\OrchLab\mimo-api-key.bin, DPAPI-encrypted), so nothing to ignore here.
+
+# --- personal / runtime state ---
+state.json
+runs/
+attachments/
+test-artifacts/
+_restore_block.py
+
+# --- logs ---
+*.log
+
+# --- python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# --- os / editor ---
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

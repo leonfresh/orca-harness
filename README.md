@@ -1,0 +1,281 @@
+# Orca Agent
+
+A two-column web harness for the Astra director + qwen4 builder workflow, built on
+Codex's **own** app-server protocol instead of screen-scraping a terminal.
+
+- **Director (left):** a real Codex thread (`codex app-server`) with the
+  `hyper-gpt` profile's instructions, model, effort and sandbox. Streams native
+  items: agent messages (live deltas), reasoning, shell commands with full output,
+  file changes with diffs, MCP calls, web searches, plans and generated images.
+- **Builder (right):** the real Codex TUI (`codex`, same look as the codex-hyper
+  terminal) runs each builder step in **its own Windows Terminal tab**, titled
+  `qwen-hyper · <job-id>`. The right column streams that same run live by
+  rendering the session's own rollout into `.orchestrator/builder.log`; the short
+  `.orchestrator/builder-report.md` opens under it. The terminal is the real
+  process, the column is its live text.
+- **Preview (side pane):** the newest HTML file is served and shown; it opens by
+  itself when a page is created during a run and reloads when the file changes.
+  Images from the run appear in a thumbnail rail.
+- **Codex panel:** native sessions, skills, MCP tools and models — list, read,
+  resume, toggle, call, save.
+- No runtime build step or Node dependencies; the compiled Tailwind CSS is served with the app.
+
+## Rebuild the brand CSS
+
+The brand layer is built with the official pinned Tailwind standalone CLI v4.1.18:
+
+```powershell
+.\.orchestrator\tailwindcss-windows-x64.exe -i brand.css -o static\brand.min.css --minify
+```
+
+Run that command from `C:\Users\leonf\NextJs\orch-lab`. The input scans only `static/index.html`; Tailwind preflight is not imported, so the existing stylesheet remains authoritative.
+
+## Start it
+
+```
+cd C:\Users\leonf\NextJs\orch-lab
+start.cmd
+```
+
+Or: `python server.py --port 4340 --dir "C:\Users\leonf\NextJs\some-project"`.
+Open <http://127.0.0.1:4340>. Set the workspace in the top bar (it is remembered).
+
+One job at a time. **Stop** interrupts the turn with `turn/interrupt` and kills
+the builder.
+
+## The builder terminal
+
+The harness owns the builder launch so the real Codex TUI is the process doing the
+work (`builder_run.py`, called through `builder-run.cmd`):
+
+- The director's developer instructions are rewritten **in memory** to call
+  `orch-lab/builder-run.cmd` instead of `qwen-exec.cmd`, and to expect the async
+  return. The profile on disk is untouched; if the launcher file is missing the
+  swap is skipped.
+- **One tab for everything.** A small dispatcher runs in a single Windows Terminal
+  tab (title `qwen-hyper · orch-lab`) and reuses it for every step and every job.
+  It is started lazily on the first builder step and stays until you close it.
+- **The step is asynchronous.** The director's command returns at once with
+  `[builder started]` — Codex kills a shell command after ~10 minutes, and holding
+  it open for a whole Blender run is what left the TUI holding the folder lock (the
+  744 stall). When the run's `task_complete` lands, a hidden watcher writes
+  `.orchestrator/builder-report.md` and `.orchestrator/builder-result.json`, and the
+  harness sends the director a **new turn** with the report, the trace and this
+  run's shots. The director opens the shots, then accepts or writes the next task.
+- **The second column mirrors the run** by rendering the session's own rollout into
+  `.orchestrator/builder.log` in the shape the column understands (`exec` with the
+  real command, `succeeded:`/`failed:` plus output, and `codex` narration). The
+  terminal is the real process; the column is its live text.
+- **One job = one builder session.** The first step starts a session; every later
+  step in the same director thread is `codex resume <session> ... "task"`. A new
+  director thread (or a workspace switch) starts a fresh builder session. The
+  trace prints `session <id> | resumed` or `new session`.
+- **Watch live** in the Builder header opens a live Windows Terminal tab on
+  `builder.log` on demand. Settings → **Builder terminal** turns the visible tab
+  off; the step then runs headless and still streams into the right column.
+- An orphaned builder left by a crashed dispatcher is cleared before the next step,
+  and helpers spawn with no console, so only one builder tab can appear.
+
+## The director's eyes, as a gate
+
+A step that produced screenshots is only accepted after the director has actually
+looked: when the builder's result turn ends, the harness scans the director's own
+rollout for `view_image` calls on **this step's** PNGs. Fewer than two, and the
+turn is not accepted — it is bounced back to the director with the image paths and
+an explicit instruction to open them and name the defects. The gate decision
+(`shots`, `viewed`, `passed`, `bounced`) is written into the run record and shown
+in the log. A bounced turn is never bounced twice.
+
+## Codex-native behaviour (not reinvented)
+
+The harness speaks the app-server JSON-RPC protocol and uses the engine's own
+methods, so the semantics match the TUI:
+
+- **Enter while a turn is running queues a steer** (`turn/steer` with the active
+  turn id). Codex applies it after the next tool call; the card in the log starts
+  as `STEER QUEUED` and flips to `STEER DELIVERED` when the user message enters the
+  turn.
+- **Esc sends it now**: `turn/interrupt`, then a new turn on the same thread with
+  the text.
+- **Ctrl+C / Stop** interrupts the turn.
+- **Images** are attached as native `localImage` input items and passed to the
+  model (paste, drop or the `+ image` button).
+- **Sessions** are real Codex threads: list, read the full transcript, resume.
+- **Skills** are Codex's own skill discovery: list, enable/disable
+  (`skills/config/write`), and save a new `SKILL.md` under `~/.codex/skills`.
+- **MCP tools** are Codex's own servers: list with schemas
+  (`mcpServerStatus/list`), call one (`mcpServer/tool/call`), reload
+  (`config/mcpServer/reload`).
+- **Models** come from `model/list`; "use for next turn" changes the director's
+  model for subsequent turns.
+- **Compact** calls `thread/compact/start` on the current thread.
+
+Slash commands in the composer: `/status /sessions /skills /mcp /models /compact
+/model <id> /steer <text> /now <text> /stop /help`.
+
+## Layout of the run
+
+- The app-server is started lazily on the first job and kept alive. Threads are
+  persisted by Codex itself (under `CODEX_HOME`), so they survive a restart.
+- The profile is read from `~/.codex/hyper-gpt.config.toml` (`--profile-file` to
+  change it): model, effort, verbosity, approval policy, sandbox and
+  `developer_instructions` are passed to `thread/start`.
+- `CODEX_HOME` is forced for the app-server so the director cannot accidentally
+  inherit the local model's home. `qwen-exec.cmd` still sets its own.
+- Each job also leaves `runs/<timestamp>/` with `brief.md`, `run.json` (thread id,
+  usage, status) and `events.jsonl` (the rendered transcript).
+
+## The preview
+
+- Files are served from the workspace root, so relative **and** root-relative
+  assets work (`/ws/<path>` for the page; `/assets/x.png` falls through to the
+  workspace).
+- Auto target: the most recently modified `.html`/`.htm`, skipping `node_modules`,
+  `.git`, `.next`, `dist`, `build`, `runs`, `_archive` and dot-directories. Images
+  are listed in the picker too.
+- An agent can point it explicitly by writing `.orchestrator/preview.json`:
+
+```json
+{ "file": "html/starraid-concept-plan.html" }
+```
+
+  or, for a running dev server:
+
+```json
+{ "url": "http://127.0.0.1:8123" }
+```
+
+- Pages that send `X-Frame-Options: DENY` cannot be framed; use **open**.
+
+## Bottom bar
+
+- **Context:** the input tokens the director re-sends on the latest call, with the
+  cached share drawn dimmer, against the model's reported context window.
+- **dir TPS:** tokens per second of the last codex message (message timestamps +
+  content token count), not the whole turn including tool waits.
+- **qwen4 TPS:** live generation rate polled from the local vLLM Prometheus
+  endpoint (default `http://127.0.0.1:8097/metrics`, `--metrics-url` to change).
+
+## Endpoints
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /api/state` | workspace, job, usage, worker tail, preview, file lists |
+| `GET /api/events` | SSE: job, native items, steer, worker, report, briefs, preview, media, metrics |
+| `POST /api/run` | `{"brief":"...","attachments":[paths]}` |
+| `POST /api/steer` | `{"text":"...","mode":"auto"|"now"}` |
+| `POST /api/stop` | interrupt the active turn |
+| `POST /api/workspace` | switch folder |
+| `POST /api/upload` | raw image body, `X-Filename` header |
+| `GET /api/native/account` | `account/read` + rate limits |
+| `GET /api/native/models` | `model/list` |
+| `GET /api/native/skills` | `skills/list` |
+| `POST /api/native/skills/toggle` | enable/disable a skill |
+| `POST /api/native/skills/save` | create a new `SKILL.md` |
+| `GET /api/native/mcp` | MCP servers + tools |
+| `POST /api/native/mcp/call` | call an MCP tool |
+| `POST /api/native/mcp/reload` | reload MCP servers |
+| `GET /api/native/threads` | native session list |
+| `POST /api/native/thread/read` | read a native transcript |
+| `POST /api/native/compact` | compact the current thread |
+| `POST /api/native/model` | model for subsequent turns |
+| `GET /api/jobs`, `GET /api/jobs/<id>` | harness run history |
+| `GET /ws/<path>` | workspace files (dotfiles/secrets blocked) |
+
+## Notes
+
+- The app-server is experimental in the CLI, so keep Codex updated; the protocol
+  bundle can be inspected with `codex app-server generate-json-schema`.
+- If the app-server exits, the harness restarts it on the next action; persisted
+  threads are still resumable.
+- Serving blocks any path segment starting with `.` and common key/secret names.
+  The server binds localhost only.
+
+## Bring your own local model
+
+Two engines, two jobs: the **director** is a Codex thread (Codex CLI and a login are
+the prerequisite), and the **builder** is a local model served over HTTP, run by the
+same Codex CLI with its own profile. The builder stays on Codex CLI even if a
+director on another engine is added later.
+
+Settings -> **Local builder model** detects, it does not ask for a path:
+
+- **detect** probes the ports model servers ship on (11434 Ollama, 1234 LM Studio,
+  8000/8097/8098 vLLM, 8080/8096 llama.cpp, 5001, 5000) and adds any other local
+  port whose owning process looks like a model server (`ollama`, `llama`, `vllm`,
+  `lm studio`, `kobold`, `sglang`, ...). So a server on a non-standard port still
+  shows up.
+- **also scan the network** sweeps Tailscale peers and the local /24 (up to ~20 s).
+- Every endpoint that answers is listed with the model ids it serves. Clicking one
+  saves `{url, model}` in `state.json`; the next builder task runs on it.
+
+What gets used at launch (`builder_run.py`): it reads the saved choice and writes
+`$CODEX_HOME/orch-builder.config.toml` with a `model_providers` entry for that base
+URL, then runs `codex -p orch-builder -m <model>`. No choice means the original
+`hyperqwen` / `qwen4` profile on 8097.
+
+**The server must speak the OpenAI Responses API.** Codex CLI 0.177+ refuses
+`wire_api = "chat"`, so the generated profile uses `wire_api = "responses"`. That
+works on vLLM and on Ollama 0.13.3+ (stateless Responses). A server that only
+offers `/v1/chat/completions` will list its models but the builder will fail at
+request time - check the version before blaming the harness.
+
+On a fresh machine the builder's Codex home is `~/.codex-orch` (or wherever
+`ORCH_BUILDER_CODEX_HOME` points); it is never your hand-managed `~/.codex`.
+
+## Builder terminal
+
+Settings -> **Builder terminal** switches between the visible Windows Terminal tab
+(`qwen-hyper * <job>`) and a hidden run. The Builder column streams the transcript
+either way; the tab is only a window onto the same process, so hiding it costs
+nothing.
+
+### Vision model (optional, the eyes for shots)
+
+The builder is usually text-only and a local director may be too, so Settings also
+detects **vision** models (Qwen-VL, llava, moondream, minicpm-v, ...) and gives
+them their own picker. They never appear in the builder list, and the builder never
+appears there. When one is picked:
+
+- every new screenshot is described before the director's next turn, and the
+  descriptions are added to that turn (and to `.orchestrator/shots-vision.json`);
+- the eyes gate counts a described shot as a look, so a director that cannot open
+  images is not locked out of accepting a step;
+- the vision server is called through the same OpenAI-compatible API
+  (`/v1/chat/completions` with a data-URI image), so llama.cpp, vLLM and Ollama all
+  work.
+
+Steering the director no longer wipes the Builder column: a resume (a steer or a
+follow-up turn) keeps the transcript and appends `--- next step in this session ---`,
+while a brand-new brief still starts clean.
+
+## The live stream
+
+Events reach the page over SSE (`/api/events`). Every event carries a monotonic
+`seq` and is sent with `id:`, so a dropped connection resumes instead of replaying
+from zero: the browser's `Last-Event-ID` wins over `?since`, the server answers with
+`retry: 2000`, and the page keeps its own high-water mark (a server restart, which
+resets the counter, is detected because the seq goes down). The page rebuilds a
+closed EventSource itself, watches for 90 s of silence while a turn runs, and polls
+`/api/state` every 5 s during a turn as a backstop. A reload should not be needed
+to see the director stream.
+
+## Savings
+
+Settings -> **Savings** controls seven independent features that reduce token waste in the builder pipeline. The slider sets the first N features in order (0-7); toggle individually for custom combinations. All features default to off (Low = unchanged workflow).
+
+| Feature | What it does |
+|---------|--------------|
+| Fresh trace | Scopes resumed builder traces to the current step only, not the full history. |
+| Compact reports | Trims repetitive tool output sent to the director, preserving outcomes and evidence. |
+| Selective shots | Deduplicates redundant screenshot evidence while keeping requested visual checks. |
+| Task templates | Supplies reusable concise builder instructions so short briefs work. |
+| Local planning | Instructs the director to delegate investigation to the builder within the same brief. |
+| Repo map | Gives the builder a bounded workspace file map with refresh/invalidation. |
+| Local repair | Attempts one targeted correction and recheck on failed verification before reporting. |
+
+**Prompt-only features:** Task templates, local planning, and repo map are instruction-level; they shape prompts but do not guarantee token savings. Fresh trace, compact reports, selective shots, and local repair are execution-level and directly affect what is sent or stored.
+
+No feature guarantees savings in every scenario. The slider is a convenience, not a contract.
+
+**Restart required:** If the server is running an older build without the `/api/savings` endpoint, restart it once to enable the API. The UI will show a hint if the endpoint returns 404.

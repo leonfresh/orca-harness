@@ -1,0 +1,1178 @@
+#!/usr/bin/env python3
+"""Run the local builder as the REAL Codex TUI in ONE persistent Windows Terminal tab,
+stream that run into the Orch Lab's Builder column, and hand the result to the
+director as its next turn.
+
+Why the harness owns this: a resumed TUI shows its history at the moment it opens
+and never live-syncs another client's turns, so a viewer attached to a thread
+somebody else drives is a mirror, not the work. For Leon to watch the real thing,
+the process that does the work must be the visible terminal.
+
+Three consequences of that, all fixed here:
+
+* One tab, not one per step. A small dispatcher runs in the tab and reuses it for
+  every step (and every job) until it is closed.
+* The director's shell command must NOT stay open for the whole run: Codex kills a
+  command after ~10 minutes, which left the TUI running and holding the lock (the
+  744 stall). The command now returns at once; when the step finishes the harness
+  sends the director the report, trace and shots as a new turn.
+* The second column mirrors the run's own rollout into .orchestrator/builder.log,
+  in the shape the column already understands (exec / codex / result blocks).
+
+Usage, from the workspace root (the director calls this instead of qwen-exec):
+    C:\\Users\\leonf\\NextJs\\orch-lab\\builder-run.cmd .orchestrator\\task-N.md
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+from datetime import datetime, timezone
+import base64
+import glob
+import json
+import mimetypes
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+import urllib.request
+from collections import Counter
+
+ORCH = ".orchestrator"
+ORCH_ROOT = os.path.dirname(os.path.abspath(__file__))
+STATE_FILE = os.path.join(ORCH_ROOT, "state.json")
+from savings import (build_repo_map, compact_report_text, dedup_shots_for_director,
+                     load_savings, trace_scope_for_fresh)
+BUILDER_PROFILE = "orch-builder"
+NODE = r"C:\nvm4w\nodejs\node.exe"
+CODEX_JS = r"C:\nvm4w\nodejs\node_modules\@openai\codex\bin\codex.js"
+CODEX_CMD = r"C:\nvm4w\nodejs\codex.cmd"
+DEFAULT_CODEX_HOME = r"C:\Users\leonf\ai-os\dashboard\data\codex\raw-local"
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+RUN_CAP = 60 * 50            # a run that goes this long is lost
+POLL = 0.5
+TAB_TITLE = "qwen-hyper \u00b7 orch-lab"
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+
+STATUS = re.compile(r"unsupported call|Invalid base64|Process exited with code [1-9]|"
+                    r"exit code [1-9]\b|Traceback \(most recent call last\)|HTTP [45]\d\d|"
+                    r"not recognized as the name of a cmdlet", re.I)
+
+
+# --------------------------------------------------------------------- helpers
+def orch_root(workdir: str) -> str:
+    """The shared .orchestrator folder: the pointers and maps that outlive one job."""
+    return os.path.join(workdir, ORCH)
+
+
+def current_job(workdir: str) -> str:
+    """The job this step belongs to: pinned in the tab's environment, else the harness
+    pointer `<workdir>/.orchestrator/current-job.txt` written just before the launch."""
+    pinned = (os.environ.get("ORCH_JOB") or "").strip()
+    if pinned:
+        return pinned
+    try:
+        with open(os.path.join(orch_root(workdir), "current-job.txt"), "r",
+                  encoding="utf-8") as fh:
+            return fh.read(400).strip()
+    except OSError:
+        return ""
+
+
+def orch_dir(workdir: str) -> str:
+    """One folder per job: .orchestrator/jobs/<id>/ holds that job's log, report, shots
+    and tab markers, so two runs can never truncate each other (2026-12-13). A run with
+    no job id - an old task file, a hand-run qwen-exec - keeps the flat folder."""
+    job = current_job(workdir)
+    if job:
+        return os.path.join(orch_root(workdir), "jobs", job)
+    return orch_root(workdir)
+
+
+def read_text(path: str, limit: int = 4096) -> str:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read(limit).strip()
+    except OSError:
+        return ""
+
+
+def read_json(path: str) -> dict:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_json(path: str, data: dict) -> None:
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+    except OSError as exc:
+        print("[builder] could not write %s: %s" % (path, exc))
+
+
+# --------------------------------------------------- the chosen local builder model
+def builder_choice() -> dict:
+    """The server + model picked in Settings (state.json, written by server.py)."""
+    choice = read_json(STATE_FILE).get("builder") or {}
+    if isinstance(choice, dict) and choice.get("url") and choice.get("model"):
+        return choice
+    return {}
+
+
+def ensure_builder_profile(choice: dict) -> None:
+    """A Codex profile in the builder's own CODEX_HOME that points at the chosen server.
+
+    Codex reads `-p <name>` as $CODEX_HOME/<name>.config.toml, so writing this file is
+    all it takes to move the builder onto Ollama, LM Studio, another vLLM, etc."""
+    base = str(choice.get("url") or "").rstrip("/")
+    if not base.endswith("/v1"):
+        base += "/v1"
+    model = str(choice.get("model") or "qwen4").replace('"', "")
+    lines = [
+        "# Written by orch-lab builder_run.py from Settings > Local builder model.",
+        'model = "%s"' % model,
+        'model_provider = "orchbuilder"',
+    ]
+    try:
+        window = int(choice.get("max_model_len") or 0)
+    except (TypeError, ValueError):
+        window = 0
+    if window > 0:
+        lines.append("model_context_window = %d" % window)
+    lines += [
+        "",
+        "[model_providers.orchbuilder]",
+        'name = "Orch Lab builder"',
+        'base_url = "%s"' % base,
+        'env_key = "LOCAL_API_KEY"',
+        'wire_api = "responses"',
+        "",
+    ]
+    path = os.path.join(codex_home(), BUILDER_PROFILE + ".config.toml")
+    try:
+        os.makedirs(codex_home(), exist_ok=True)
+        current = read_text(path)
+        wanted = "\n".join(lines)
+        if current != wanted:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(wanted)
+    except OSError as exc:
+        print("[builder] could not write the builder profile: %s" % exc)
+
+
+def builder_target() -> tuple:
+    """(profile, model) for this run: the saved choice, or the hyperqwen/qwen4 default."""
+    choice = builder_choice()
+    if choice:
+        ensure_builder_profile(choice)
+        return BUILDER_PROFILE, str(choice["model"])
+    return "hyperqwen", "qwen4"
+
+
+# ------------------------------------------------------- the eyes, for a blind builder
+IMAGE_REJECT = re.compile(
+    r"at most 0 image|image\(s\) may be provided|does not support image|"
+    r"image input.*not supported", re.I)
+
+
+def image_rejection(text: str) -> bool:
+    return bool(IMAGE_REJECT.search(str(text or "")))
+
+
+def vision_choice() -> dict:
+    v = read_json(STATE_FILE).get("vision") or {}
+    if isinstance(v, dict) and v.get("url") and v.get("model"):
+        return v
+    return {}
+
+
+def describe_shots_text(workdir: str, since: float, limit: int = 3) -> str:
+    """Describe this run's new screenshots with the configured vision model.
+
+    The builder cannot accept images; when a task still makes it try, the harness
+    routes the picture to the local vision server and hands back text instead."""
+    vision = vision_choice()
+    if not vision:
+        return ""
+    shots = [p for _stamp, p in run_shots(workdir, since)][-limit:]
+    if not shots:
+        return ""
+    base = str(vision.get("url") or "").rstrip("/")
+    api = base + ("/chat/completions" if base.endswith("/v1") else "/v1/chat/completions")
+    lines, described = [], {}
+    for path in shots:
+        try:
+            with open(path, "rb") as fh:
+                raw = fh.read(8 * 1024 * 1024)
+        except OSError:
+            continue
+        mime = mimetypes.guess_type(path)[0] or "image/png"
+        payload = {
+            "model": vision.get("model"),
+            "max_tokens": 220,
+            "temperature": 0,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text":
+                 "Name the visible defects in this screenshot and where they are: layout, "
+                 "overlaps, missing content, clipped text. Short."},
+                {"type": "image_url", "image_url": {
+                    "url": "data:%s;base64,%s" % (mime, base64.b64encode(raw).decode("ascii"))}},
+            ]}],
+        }
+        try:
+            req = urllib.request.Request(api, data=json.dumps(payload).encode("utf-8"),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                data = json.loads(resp.read(2_000_000).decode("utf-8", "replace"))
+            text = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+        except Exception as exc:
+            text = "(vision check failed: %s)" % str(exc)[:120]
+        if text:
+            described[path] = " ".join(text.split())
+            lines.append("- %s:\n  %s" % (os.path.basename(path), described[path]))
+    if described:
+        write_json(os.path.join(orch_dir(workdir), "shots-vision.json"),
+                   {"shots": described, "model": vision.get("model"),
+                    "url": vision.get("url"), "at": time.time()})
+    return ("Vision model's read of this step's shots (the builder cannot receive images):\n"
+            + "\n".join(lines)) if lines else ""
+
+
+def codex_home() -> str:
+    """The BUILDER's own Codex home, never the director's.
+
+    The director's app-server forces CODEX_HOME=~/.codex into the environment of every
+    command it runs, so reading os.environ["CODEX_HOME"] here would drag the builder
+    onto the director's OpenAI config (and its session store). Pin the local home.
+    On another machine: set ORCH_BUILDER_CODEX_HOME, or the harness keeps its own
+    ~/.codex-orch so it never edits the Codex install you use by hand.
+    """
+    pinned = os.environ.get("ORCH_BUILDER_CODEX_HOME")
+    if pinned:
+        return pinned
+    if os.path.isdir(DEFAULT_CODEX_HOME):
+        return DEFAULT_CODEX_HOME
+    return os.path.join(os.path.expanduser("~"), ".codex-orch")
+
+
+def env_for_builder() -> dict:
+    env = dict(os.environ)
+    env["CODEX_HOME"] = codex_home()
+    env["LOCAL_API_KEY"] = env.get("LOCAL_API_KEY") or "local"
+    return env
+
+
+def pid_alive(pid: int) -> bool:
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    try:
+        import ctypes
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return False
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return True
+    except Exception:
+        return False
+
+
+def builder_pids(workdir: str) -> list[int]:
+    """node processes running Codex in this folder (any subcommand)."""
+    if os.name != "nt":
+        return []
+    w = workdir.replace("'", "''").lower()
+    ps = ("$w = '" + w + "'; "
+          "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | "
+          "Where-Object { $_.CommandLine -and $_.CommandLine.Contains('codex') -and "
+          "$_.CommandLine.ToLower().Contains($w) -and "
+          "$_.ProcessId -ne " + str(os.getpid()) + " } | "
+          "Select-Object -ExpandProperty ProcessId")
+    try:
+        out = subprocess.check_output(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+            stderr=subprocess.DEVNULL, timeout=25, creationflags=CREATE_NO_WINDOW)
+        return [int(x) for x in out.decode("utf-8", "replace").split() if x.strip().isdigit()]
+    except Exception:
+        return []
+
+
+def kill_pids(pids: list[int]) -> None:
+    for pid in pids:
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           capture_output=True, creationflags=CREATE_NO_WINDOW)
+        except OSError:
+            pass
+
+
+def clear_report(report: str) -> None:
+    try:
+        if os.path.exists(report):
+            os.remove(report)
+    except OSError:
+        pass
+
+
+def session_path(workdir: str) -> str:
+    return os.path.join(orch_root(workdir), "builder-session.json")
+
+
+def sessions_path(workdir: str) -> str:
+    """Every director thread's builder session, so switching between director
+    sessions resumes the matching builder instead of starting a fresh one."""
+    return os.path.join(orch_root(workdir), "builder-sessions.json")
+
+
+def load_session(workdir: str) -> dict:
+    return read_json(session_path(workdir))
+
+
+def _session_map(workdir: str) -> dict:
+    data = read_json(sessions_path(workdir))
+    threads = data.get("threads")
+    return threads if isinstance(threads, dict) else {}
+
+
+def session_for_thread(workdir: str, thread: str) -> str:
+    entry = _session_map(workdir).get(thread or "") or {}
+    return str(entry.get("session") or "").strip()
+
+
+def remember_session(workdir: str, thread: str, session: str, steps=None) -> None:
+    if not thread or not session:
+        return
+    threads = _session_map(workdir)
+    prev = threads.get(thread) or {}
+    threads[thread] = {
+        "session": session,
+        "steps": int(steps if steps is not None else (prev.get("steps") or 0)) + (0 if steps is not None else 1),
+        "updated": time.time(),
+    }
+    write_json(sessions_path(workdir), {"threads": threads})
+
+
+def session_to_resume(workdir: str) -> str:
+    """The builder session that belongs to the CURRENT director thread.
+
+    A new director session maps to nothing, so the builder starts fresh; an older
+    director session that comes back maps to its own builder session and resumes it.
+    """
+    thread = read_text(os.path.join(orch_root(workdir), "orch-thread.txt")).strip()
+    if thread:
+        mapped = session_for_thread(workdir, thread)
+        if mapped:
+            return mapped
+    data = load_session(workdir)
+    sid = str(data.get("session") or "").strip()
+    stored = str(data.get("thread") or "").strip()
+    if not sid:
+        return ""
+    if thread and stored and thread != stored:
+        return ""            # a different director thread is a different job
+    return sid
+
+
+def rollout_session_id(path: str) -> str:
+    m = re.search(r"-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$",
+                  os.path.basename(path))
+    return m.group(1) if m else ""
+
+
+def rollout_identity(path: str | None) -> tuple:
+    """Stable fingerprint of one rollout generation for pre/post-run comparison."""
+    if not path:
+        return ("",)
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return (os.path.normcase(os.path.abspath(path)),)
+    with open(path, "rb") as fh:
+        head = fh.read(4096)
+    return (os.path.normcase(os.path.abspath(path)), stat.st_dev,
+            stat.st_ino, stat.st_size, int(stat.st_mtime_ns),
+            hashlib.sha256(head).hexdigest())
+
+
+def rollout_timestamp(rec: dict) -> float:
+    """Parse rollout timestamps, including ISO 8601 strings used by real files."""
+    value = rec.get("timestamp") if isinstance(rec, dict) else None
+    if isinstance(value, bool):
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return 0.0
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return 0.0
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    return 0.0
+
+
+def find_rollout(root: str, since: float, workdir: str, session: str) -> str | None:
+    if not os.path.isdir(root):
+        return None
+    if session:
+        hits = glob.glob(os.path.join(root, "**", "rollout-*%s.jsonl" % session), recursive=True)
+        if hits:
+            try:
+                return max(hits, key=os.path.getmtime)
+            except OSError:
+                return None
+    best, best_t = None, 0.0
+    for dirpath, _dirs, files in os.walk(root):
+        for name in files:
+            if not name.endswith(".jsonl"):
+                continue
+            path = os.path.join(dirpath, name)
+            try:
+                stamp = os.path.getmtime(path)
+            except OSError:
+                continue
+            if stamp < since - 5 or stamp <= best_t:
+                continue
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                    first = json.loads(fh.readline() or "{}")
+                cwd = str(((first.get("payload") or {}).get("cwd") or "")).lower()
+            except (OSError, ValueError):
+                cwd = ""
+            if cwd == workdir.lower():
+                best, best_t = path, stamp
+    return best
+
+
+def png_size(path: str):
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(24)
+        if head[:8] != b"\x89PNG\r\n\x1a\n":
+            return None
+        return struct.unpack(">II", head[16:24])
+    except OSError:
+        return None
+
+
+def set_title(text: str) -> None:
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        ctypes.windll.kernel32.SetConsoleTitleW(text)
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------------- tab markers
+def tab_ready(workdir: str) -> str:
+    return os.path.join(orch_dir(workdir), "builder-tab.ready.json")
+
+
+def tab_request(workdir: str) -> str:
+    return os.path.join(orch_dir(workdir), "builder-request.json")
+
+
+def tab_active(workdir: str) -> str:
+    return os.path.join(orch_dir(workdir), "builder-active.json")
+
+
+def result_path(workdir: str) -> str:
+    return os.path.join(orch_dir(workdir), "builder-result.json")
+
+
+def done_path(workdir: str) -> str:
+    return os.path.join(orch_dir(workdir), "builder-done.txt")
+
+
+def tab_is_live(workdir: str) -> bool:
+    ready = read_json(tab_ready(workdir))
+    if not ready:
+        return False
+    if os.path.normcase(str(ready.get("workdir") or "")) != os.path.normcase(workdir):
+        return False
+    return pid_alive(int(ready.get("pid") or 0))
+
+
+def tab_title(workdir: str) -> str:
+    """One tab says which job it is. The job id is the only stable name we have."""
+    job = current_job(workdir)
+    return ("orca \u00b7 " + job) if job else TAB_TITLE
+
+
+def write_tab_shim(workdir: str) -> str:
+    shim = os.path.join(orch_dir(workdir), "builder-tab.cmd")
+    os.makedirs(os.path.dirname(shim), exist_ok=True)
+    py = os.path.abspath(sys.executable)
+    script = os.path.abspath(__file__)
+    job = current_job(workdir)
+
+    def q(p: str) -> str:
+        return '"' + p.replace('"', '""') + '"'
+
+    lines = [
+        "@echo off",
+        'set "CODEX_HOME=%s"' % codex_home(),
+        'set "LOCAL_API_KEY=%s"' % (os.environ.get("LOCAL_API_KEY") or "local"),
+        "cd /d %s" % q(workdir),
+    ]
+    if job:
+        # Pinned for the life of this tab: the harness's current-job.txt moves on to
+        # the next job, and this tab must keep serving the one it was opened for.
+        lines.append('set "ORCH_JOB=%s"' % job)
+        lines.append("%s %s --tab %s --job %s" % (q(py), q(script), q(workdir), q(job)))
+    else:
+        lines.append("%s %s --tab %s" % (q(py), q(script), q(workdir)))
+    with open(shim, "w", encoding="utf-8", newline="\r\n") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return shim
+
+
+def ensure_tab(workdir: str) -> bool:
+    """A tab per job. A live tab for this job is reused; a finished job's tab is left
+    alone (its transcript stays readable) and the new job gets its own."""
+    if tab_is_live(workdir):
+        return True
+    try:
+        os.remove(tab_ready(workdir))
+    except OSError:
+        pass
+    shim = write_tab_shim(workdir)
+    try:
+        subprocess.Popen(["wt.exe", "-w", "0", "new-tab", "--title", tab_title(workdir),
+                          "--suppressApplicationTitle", "cmd", "/k", "call", shim],
+                         cwd=workdir)
+    except OSError as exc:
+        print("[builder] could not open Windows Terminal: %s" % exc)
+        return False
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        if tab_is_live(workdir):
+            return True
+        time.sleep(0.3)
+    print("[builder] the builder tab did not come up; running this step headless")
+    return False
+
+
+# ---------------------------------------------------------------- the TUI
+def codex_cli() -> list[str]:
+    """The codex entry point: this machine's node install, else `codex` on PATH."""
+    if os.path.isfile(NODE) and os.path.isfile(CODEX_JS):
+        return [NODE, CODEX_JS]
+    exe = shutil.which("codex")
+    return [exe] if exe else [NODE, CODEX_JS]
+
+
+def codex_cmd() -> str:
+    """The .cmd shim for `codex exec`, else whatever `codex` resolves to."""
+    if os.path.isfile(CODEX_CMD):
+        return CODEX_CMD
+    return shutil.which("codex") or CODEX_CMD
+
+
+def tui_argv(workdir: str, resume: str, prompt: str) -> list[str]:
+    profile, model = builder_target()
+    if resume:
+        return codex_cli() + ["resume", resume, "-p", profile, "-m", model, "-C", workdir,
+                              "-a", "never", "-s", "danger-full-access", "--no-alt-screen", prompt]
+    return codex_cli() + ["-p", profile, "-m", model, "-a", "never",
+                          "-s", "danger-full-access", "--no-alt-screen", prompt]
+
+
+def write_done(workdir: str, rc: int) -> None:
+    try:
+        with open(done_path(workdir), "w", encoding="utf-8") as fh:
+            fh.write(str(rc))
+    except OSError:
+        pass
+
+
+# ------------------------------------------------------------- the mirror
+def render_event(rec: dict) -> str:
+    """The shape buildWorkerNodes() already understands: exec / codex / result."""
+    kind = rec.get("type")
+    payload = rec.get("payload") or {}
+    if kind == "response_item":
+        item = payload.get("type")
+        if item == "function_call":
+            name = payload.get("name") or "?"
+            args = payload.get("arguments") or ""
+            try:
+                parsed = json.loads(args) if isinstance(args, str) else (args or {})
+            except ValueError:
+                parsed = {}
+            if name == "exec_command" and isinstance(parsed, dict) and parsed.get("cmd"):
+                cmd = str(parsed["cmd"])
+            elif isinstance(parsed, dict) and parsed.get("path"):
+                cmd = "%s %s" % (name, parsed["path"])
+            elif isinstance(parsed, dict) and parsed.get("file_path"):
+                cmd = "%s %s" % (name, parsed["file_path"])
+            else:
+                cmd = name
+            return "\nexec\n%s\n" % " ".join(cmd.split())[:400]
+        if item == "function_call_output":
+            text = str(payload.get("output") or "")
+            bad = bool(STATUS.search(" ".join(text.split())[:220]))
+            lines = text.splitlines() or [text]
+            head = "\n".join(lines[:16])
+            if len(lines) > 16:
+                head += "\n  ... [%d more lines]" % (len(lines) - 16)
+            return " %s:\n%s\n" % ("failed" if bad else "succeeded", head)
+        if item == "message" and payload.get("role") == "assistant" \
+                and payload.get("status") == "completed":
+            text = "".join((part.get("text") or "")
+                           for part in (payload.get("content") or [])
+                           if isinstance(part, dict))
+            return "\ncodex\n%s\n" % text if text.strip() else ""
+        if item == "reasoning":
+            parts = list(payload.get("summary") or []) + list(payload.get("content") or [])
+            text = "\n".join(str(p) for p in parts if str(p).strip())
+            return "\nthinking\n%s\n" % text if text.strip() else ""
+    elif kind == "event_msg" and payload.get("type") == "task_started":
+        return "\n--- builder step ---\n"
+    return ""
+
+
+def _append(log: str, text: str) -> None:
+    try:
+        with open(log, "a", encoding="utf-8", errors="replace") as fh:
+            fh.write(text)
+            fh.flush()
+    except OSError:
+        pass
+
+
+def watch_loop(workdir: str, task: str, resume: str, since: float) -> int:
+    report = os.path.join(orch_dir(workdir), "builder-report.md")
+    log = os.path.join(orch_dir(workdir), "builder.log")
+    root = os.path.join(codex_home(), "sessions")
+    rollout = find_rollout(root, since, workdir, resume)
+    trace_scope = (rollout, 0, None, False)
+    if rollout:
+        try:
+            trace_scope = (rollout, os.path.getsize(rollout),
+                           rollout_identity(rollout), bool(resume))
+        except OSError:
+            trace_scope = (rollout, 0, None, bool(resume))
+    try:
+        if resume:
+            # Same builder session, next step: keep the earlier steps on screen and
+            # mark the seam. Steering the director used to wipe this column.
+            with open(log, "a", encoding="utf-8") as fh:
+                fh.write("\n\n--- next step in this session ---\n")
+        else:
+            open(log, "wb").close()
+    except OSError:
+        pass
+    pos = os.path.getsize(rollout) if (rollout and resume) else 0
+    pending = b""
+    last_message = ""
+    deadline = time.time() + RUN_CAP
+    while time.time() < deadline:
+        if rollout is None:
+            rollout = find_rollout(root, since, workdir, resume)
+            if rollout:
+                pos = os.path.getsize(rollout) if resume else 0
+                trace_scope = (rollout, pos, rollout_identity(rollout), bool(resume))
+        if rollout and os.path.exists(rollout):
+            try:
+                with open(rollout, "rb") as fh:
+                    fh.seek(pos)
+                    chunk = fh.read()
+                    pos = fh.tell()
+            except OSError:
+                chunk = b""
+            pending += chunk
+            lines = pending.split(b"\n")
+            pending = lines.pop() if lines else b""
+            rendered = []
+            for raw in lines:
+                try:
+                    rec = json.loads(raw.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                text = render_event(rec)
+                if text:
+                    rendered.append(text)
+                payload = rec.get("payload") or {}
+                if isinstance(payload, dict) and payload.get("type") == "task_complete":
+                    if (payload.get("completed_at") or 0) >= since - 5:
+                        last_message = str(payload.get("last_agent_message") or "")
+                        err = payload.get("error")
+                        emsg = str(err.get("message") or "") if isinstance(err, dict) else ""
+                        if not last_message and emsg:
+                            # An image sent to the text-only builder kills the turn and
+                            # used to return silence. Report it, and route the picture
+                            # to the vision model when one is configured.
+                            last_message = ("BUILDER STEP FAILED before it could report:\n"
+                                            + emsg[:800])
+                            _append(log, "\n--- builder error ---\n" + emsg[:800] + "\n")
+                            if image_rejection(emsg):
+                                read = describe_shots_text(workdir, since)
+                                if read:
+                                    last_message += "\n\n" + read
+                                    _append(log, "\n" + read + "\n")
+                        if rendered:
+                            _append(log, "".join(rendered))
+                        finish_watch(workdir, task, resume, rollout, last_message, 0, since, trace_scope)
+                        return 0
+            if rendered:
+                _append(log, "".join(rendered))
+        if os.path.exists(done_path(workdir)):
+            finish_watch(workdir, task, resume, rollout, last_message, 0, since, trace_scope)
+            return 0
+        time.sleep(POLL)
+    finish_watch(workdir, task, resume, rollout, last_message, 1, since, trace_scope)
+    return 1
+
+
+def finish_watch(workdir: str, task: str, resume: str, rollout: str | None,
+                 message: str, rc: int, since: float, trace_scope: tuple | None = None) -> None:
+    report = os.path.join(orch_dir(workdir), "builder-report.md")
+    if message:
+        try:
+            with open(report, "w", encoding="utf-8") as fh:
+                fh.write(message.rstrip() + "\n")
+        except OSError:
+            pass
+    else:
+        _append(os.path.join(orch_dir(workdir), "builder.log"),
+                "\n--- the run ended without a final message ---\n")
+    sid = rollout_session_id(rollout) if rollout else ""
+    prev = load_session(workdir)
+    thread = read_text(os.path.join(orch_root(workdir), "orch-thread.txt")).strip()
+    same_thread = str(prev.get("thread") or "") == thread
+    steps = (int(prev.get("steps") or 0) + 1) if same_thread else 1
+    # Only a resumed run may fall back to the previous session id; a fresh session
+    # (resume == "") must never inherit one, or a new director thread would map to
+    # the old thread's builder and skip its /new.
+    kept = sid or (str(prev.get("session") or "") if resume else "")
+    # Keep a builder session per director thread: switching back to an older director
+    # session then resumes the builder that belongs to it instead of starting over.
+    remember_session(workdir, thread, kept, steps=steps)
+    write_json(session_path(workdir), {
+        "thread": thread,
+        "session": kept,
+        "steps": steps,
+        "updated": time.time(),
+        "resumed": bool(resume),
+    })
+    _sav = load_savings(read_json(STATE_FILE))
+    scope_rollout, scope_offset, scope_identity, scope_resume = (
+        trace_scope if isinstance(trace_scope, tuple) and len(trace_scope) == 4
+        else (rollout, 0, None, bool(resume)))
+    trace_rollout = rollout
+    if (scope_rollout and rollout and scope_identity
+            and rollout_identity(rollout)[:3] != scope_identity[:3]):
+        trace_rollout = None
+    elif scope_rollout != rollout:
+        trace_rollout = rollout
+    if scope_identity is None:
+        scope_offset = 0
+    scope_since, scoped_offset = trace_scope_for_fresh(
+        _sav, trace_rollout, bool(scope_resume), since, scope_offset)
+    _raw_shots = [p for _t, p in run_shots(workdir, since)][-12:]
+    _required = any(word in (message or "").lower() for word in
+                    ("screenshot", "visual", "canvas", "render"))
+    _final_shots = dedup_shots_for_director(
+        _raw_shots, required_visual=_required) if _sav.get("selectiveShots") else _raw_shots
+    write_json(result_path(workdir), {
+        "rc": rc,
+        "report": message,
+        "trace": trace_text(trace_rollout, resume, savings=_sav,
+                         since=scope_since, offset=scoped_offset,
+                         identity=scope_identity),
+        "shots": _final_shots,
+        "session": sid,
+        "resumed": bool(resume),
+        "task": os.path.basename(task),
+        "finished": time.time(),
+    })
+    write_done(workdir, rc)
+
+
+# ------------------------------------------------------------ trace and shots
+def trace_text(rollout: str | None, resume: bool, savings: dict | None = None,
+               since: float = 0, offset: int = 0, identity: tuple | None = None) -> str:
+    if not rollout:
+        return "--- builder trace: no rollout file found ---"
+    calls = []
+    errors = unsupported = 0
+    samples = []
+    final = ""
+    try:
+        current_identity = rollout_identity(rollout)
+        same_file = bool(identity and current_identity[:3] == identity[:3])
+        unchanged = bool(same_file and current_identity[3:] == identity[3:])
+        use_offset = bool(savings and savings.get("freshTrace") and resume
+                          and identity and same_file)
+        current_size = current_identity[3]
+        if use_offset and offset > current_size:
+            use_offset = False
+        with open(rollout, "r", encoding="utf-8", errors="replace") as fh:
+            if use_offset and offset > 0:
+                if current_identity[3] < offset or not unchanged:
+                    use_offset = False
+                else:
+                    try:
+                        fh.seek(offset)
+                        if fh.tell() != offset:
+                            use_offset = False
+                    except OSError:
+                        return "--- builder trace: could not seek to the current step ---"
+            for raw in fh:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if use_offset and since > 0:
+                    if rollout_timestamp(rec) < since:
+                        continue
+                if rec.get("type") != "response_item":
+                    continue
+                payload = rec.get("payload") or {}
+                kind = payload.get("type")
+                if kind == "function_call":
+                    calls.append((payload.get("name") or "?", str(payload.get("arguments") or "")))
+                elif kind == "function_call_output":
+                    output = str(payload.get("output") or "")
+                    out = " ".join(output.split())[:220]
+                    if "unsupported call" in out:
+                        unsupported += 1
+                    body = [l for l in output.splitlines()
+                            if l.strip() and not l.strip().startswith(
+                                ("Chunk ID", "Wall time", "Process exited",
+                                 "Original token", "Output:"))]
+                    if body and STATUS.search(out):
+                        errors += 1
+                        if len(samples) < 3:
+                            samples.append(out[:130])
+                elif kind == "message" and payload.get("role") == "assistant":
+                    text = "".join((part.get("text") or "")
+                                   for part in (payload.get("content") or [])
+                                   if isinstance(part, dict))
+                    if text:
+                        final = text
+    except OSError as exc:
+        return "--- builder trace: could not read the rollout: %s ---" % exc
+    sid = rollout_session_id(rollout)
+    age = (time.time() - os.path.getmtime(rollout)) / 60.0 if os.path.exists(rollout) else 0
+    counts = Counter(name for name, _a in calls)
+    repeats = Counter(a for _n, a in calls)
+    lines = ["--- builder trace: %s (%.0f min ago) ---" % (os.path.basename(rollout), age),
+             "session %s | %s" % (sid or "?", ("resumed" if resume else "new session")),
+             "tool calls %d | results with errors %d | unsupported calls %d | final message %d chars"
+             % (len(calls), errors, unsupported, len(final)),
+             "tools: " + (", ".join("%s %d" % (k, v) for k, v in counts.most_common(6)) or "none")]
+    for args, count in repeats.most_common(2):
+        if count > 1:
+            lines.append("repeated %dx: %s" % (count, " ".join(args.split())[:120]))
+    for sample in samples:
+        lines.append("error: " + sample)
+    if unsupported or errors >= 3:
+        lines.append("verdict: THRASHED - do not accept a PASS from this run without fresh evidence")
+    elif errors:
+        lines.append("verdict: %d tool error(s) - check what they were" % errors)
+    else:
+        lines.append("verdict: clean tool run")
+    return "\n".join(lines)
+
+
+def run_shots(workdir: str, since: float):
+    found = []
+    # The whole .orchestrator tree: a shot may sit in this job's folder or, when the
+    # director wrote it by its own path, in the flat one.
+    for dirpath, _dirs, files in os.walk(orch_root(workdir)):
+        for name in files:
+            if not name.lower().endswith(IMAGE_EXTS):
+                continue
+            path = os.path.join(dirpath, name)
+            try:
+                stamp = os.path.getmtime(path)
+            except OSError:
+                continue
+            if stamp >= since - 5:
+                found.append((stamp, path))
+    found.sort()
+    return found
+
+
+def shots_text(workdir: str, task: str, since: float, savings: dict | None = None) -> str:
+    visual = False
+    try:
+        with open(task, "r", encoding="utf-8", errors="replace") as fh:
+            low = fh.read().lower()
+        visual = any(w in low for w in ("screenshot", "shots", "shot ", "visual", "canvas",
+                                        "render", "vision", "page"))
+    except OSError:
+        pass
+    found = run_shots(workdir, since)
+    if savings and savings.get("selectiveShots"):
+        _paths = [p for _t, p in found]
+        _deduped = dedup_shots_for_director(_paths, required_visual=visual)
+        found = [(t, p) for t, p in found if p in set(_deduped)]
+    if found:
+        lines = ["--- new shots (open each with view_image before you accept) ---"]
+        for stamp, path in found[-8:]:
+            size = png_size(path) if path.lower().endswith(".png") else None
+            dims = "%dx%d" % size if size else "?"
+            lines.append("%s  %s  %.0f min ago" % (path, dims, (time.time() - stamp) / 60.0))
+        return "\n".join(lines)
+    if visual:
+        return ("--- new shots: NONE ---\n"
+                "WARNING: this task mentions a visual check but the run wrote no new screenshot "
+                "under .orchestrator/. Do not accept a PASS on the picture.")
+    return ""
+
+
+# ------------------------------------------------------- headless fallback
+def headless(task: str, workdir: str) -> int:
+    """No visible tab: run the builder hidden, still stream into builder.log."""
+    report = os.path.join(orch_dir(workdir), "builder-report.md")
+    log = os.path.join(orch_dir(workdir), "builder.log")
+    resume = session_to_resume(workdir)
+    since = time.time()
+    profile, model = builder_target()
+    clear_report(report)
+    with open(task, "rb") as fh:
+        prompt = fh.read()
+    if resume:
+        argv = ["cmd", "/c", codex_cmd(), "-p", profile, "exec", "resume", resume,
+                "-m", model, "--skip-git-repo-check", "-o", report, "-"]
+    else:
+        argv = ["cmd", "/c", codex_cmd(), "-p", profile, "-m", model, "exec",
+                "--skip-git-repo-check", "-C", workdir, "-o", report, "-"]
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, cwd=workdir, env=env_for_builder(),
+                            creationflags=CREATE_NO_WINDOW)
+    try:
+        proc.stdin.write(prompt)
+        proc.stdin.close()
+    except OSError:
+        pass
+    if resume:
+        try:
+            with open(log, "a", encoding="utf-8") as fh:
+                fh.write("\n\n--- next step in this session ---\n")
+        except OSError:
+            pass
+    with open(log, "ab" if resume else "wb") as lf:
+        for raw in iter(proc.stdout.readline, b""):
+            lf.write(raw)
+            lf.flush()
+    rc = proc.wait()
+    message = read_text(report, 64 * 1024)
+    root = os.path.join(codex_home(), "sessions")
+    rollout = find_rollout(root, since, workdir, resume)
+    if not message and rollout:
+        for line in open(rollout, encoding="utf-8", errors="replace"):
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            payload = rec.get("payload") or {}
+            if isinstance(payload, dict) and payload.get("type") == "task_complete":
+                message = str(payload.get("last_agent_message") or "")
+                err = payload.get("error")
+                emsg = str(err.get("message") or "") if isinstance(err, dict) else ""
+                if not message and emsg:
+                    message = ("BUILDER STEP FAILED before it could report:\n" + emsg[:800])
+                    if image_rejection(emsg):
+                        read = describe_shots_text(workdir, since)
+                        if read:
+                            message += "\n\n" + read
+    finish_watch(workdir, task, resume, rollout, message, rc, since)
+    return rc
+
+
+# ------------------------------------------------------------- dispatcher
+def run_request(workdir: str, req: dict) -> None:
+    task = str(req.get("task") or "")
+    resume = str(req.get("resume") or "")
+    since = float(req.get("since") or time.time())
+    job = str(req.get("job") or "")
+    if job:
+        set_title("qwen-hyper \u00b7 " + job)
+    write_json(tab_active(workdir), {"pid": os.getpid(), "task": task, "started": time.time()})
+    try:
+        prompt = read_text(task, 400 * 1024)
+        if not prompt:
+            write_json(result_path(workdir), {"rc": 2, "report": "empty task file",
+                                              "trace": "", "shots": [], "finished": time.time()})
+            write_done(workdir, 2)
+            return
+        watch = [sys.executable, os.path.abspath(__file__), "--watch", workdir, task,
+                 resume, str(since)]
+        try:
+            subprocess.Popen(watch, cwd=workdir, env=env_for_builder(),
+                             creationflags=CREATE_NO_WINDOW)
+        except OSError as exc:
+            print("[builder] could not start the watcher: %s" % exc)
+        print("[builder] %s session%s"
+              % ("resuming" if resume else "starting a new", (" " + resume) if resume else ""),
+              flush=True)
+        proc = subprocess.Popen(tui_argv(workdir, resume, prompt), cwd=workdir,
+                                env=env_for_builder())
+        deadline = time.time() + RUN_CAP
+        while time.time() < deadline:
+            if os.path.exists(done_path(workdir)):
+                time.sleep(1.2)          # let the final frame land before closing
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(POLL)
+        if proc.poll() is None:
+            proc.terminate()
+        if not os.path.exists(done_path(workdir)):
+            write_done(workdir, 1)
+    finally:
+        try:
+            os.remove(tab_active(workdir))
+        except OSError:
+            pass
+
+
+def dispatcher(workdir: str, job: str = "") -> int:
+    """One tab, one job: wait for requests, run each TUI here, repeat. Never exits."""
+    workdir = os.path.abspath(workdir)
+    # Pin this tab to its job before anything resolves a path, so every marker it
+    # writes belongs to this job and no other tab can ever read it.
+    if job:
+        os.environ["ORCH_JOB"] = job
+    os.makedirs(orch_dir(workdir), exist_ok=True)
+    write_json(tab_ready(workdir), {"pid": os.getpid(), "workdir": workdir,
+                                    "started": time.time()})
+    # Ignore any request left by an earlier tab; only a newer one is for us.
+    last = float(read_json(tab_request(workdir)).get("seq") or 0)
+    try:
+        while True:
+            req = read_json(tab_request(workdir))
+            seq = float(req.get("seq") or 0)
+            if seq > last:
+                last = seq
+                # An orphaned builder from a crashed dispatcher would hold the folder;
+                # no request is active, so it is safe to clear it now.
+                if not os.path.exists(tab_active(workdir)):
+                    orphan = builder_pids(workdir)
+                    if orphan:
+                        print("[builder] clearing orphaned builder pid(s): %s" % orphan, flush=True)
+                        kill_pids(orphan)
+                run_request(workdir, req)
+            time.sleep(0.5)
+    finally:
+        try:
+            os.remove(tab_ready(workdir))
+        except OSError:
+            pass
+
+
+# ------------------------------------------------------------------ launcher
+def launcher(task: str, workdir: str) -> int:
+    workdir = os.path.abspath(workdir)
+    task = task if os.path.isabs(task) else os.path.join(workdir, task)
+    if not os.path.isfile(task):
+        print("builder-run: no such task file: %s" % task)
+        return 2
+    # Pin this step to its job now: the harness may point current-job.txt at the next
+    # job the moment this one is running, and this step's files must not follow it.
+    job = current_job(workdir)
+    if job:
+        os.environ["ORCH_JOB"] = job
+    os.makedirs(orch_dir(workdir), exist_ok=True)
+    if os.path.exists(tab_active(workdir)):
+        print("[builder busy] a step is already running for job %s in %s. The harness will "
+              "send its report when it finishes; do not start another." % (job, workdir))
+        return 3
+    enabled = True
+    try:
+        with open(os.path.join(orch_root(workdir), "builder-terminal.json"), "r",
+                  encoding="utf-8") as fh:
+            enabled = bool(json.load(fh).get("enabled", True))
+    except (OSError, ValueError, AttributeError):
+        pass
+    resume = session_to_resume(workdir)
+    job = job or time.strftime("%H%M%S")
+    since = time.time()
+    try:
+        os.remove(done_path(workdir))
+    except OSError:
+        pass
+    try:
+        os.remove(result_path(workdir))
+    except OSError:
+        pass
+    clear_report(os.path.join(orch_dir(workdir), "builder-report.md"))
+
+    if enabled and os.name == "nt" and ensure_tab(workdir):
+        write_json(tab_request(workdir), {
+            "seq": time.time_ns(), "task": task, "resume": resume,
+            "since": since, "job": job,
+        })
+        print("[builder started] qwen-hyper \u00b7 %s is running in its own builder tab; "
+              "the harness will send the report, trace and shots when it finishes. "
+              "Do not run another builder step now." % job, flush=True)
+        return 0
+
+    # No tab: run hidden, detached, and let the harness deliver the result.
+    args = [sys.executable, os.path.abspath(__file__), "--headless", workdir, task]
+    try:
+        subprocess.Popen(args, cwd=workdir, env=env_for_builder(),
+                         creationflags=CREATE_NO_WINDOW,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as exc:
+        print("[builder] could not start the headless builder: %s" % exc)
+        return 1
+    print("[builder started] qwen-hyper \u00b7 %s is running headless; the harness will send "
+          "the report when it finishes." % job, flush=True)
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("--tab", default=None)
+    ap.add_argument("--job", default=None)
+    ap.add_argument("--watch", action="store_true")
+    ap.add_argument("--headless", action="store_true")
+    ap.add_argument("rest", nargs="*")
+    args, _unknown = ap.parse_known_args()
+    rest = args.rest
+    if args.tab:
+        return dispatcher(args.tab, args.job or "")
+    if args.watch:
+        # --watch WORKDIR TASK RESUME SINCE
+        if len(rest) < 4:
+            return 2
+        return watch_loop(rest[0], rest[1], rest[2], float(rest[3]))
+    if args.headless:
+        if len(rest) < 2:
+            return 2
+        return headless(rest[1], rest[0])
+    if not rest:
+        print("builder_run: TASK [WORKDIR]")
+        return 2
+    task = rest[0]
+    workdir = rest[1] if len(rest) > 1 else os.getcwd()
+    return launcher(task, workdir)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Orca Agent · Astra + qwen4</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/brand.min.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand gap-[10px]">
+    <img class="brand-logo" src="/static/logo.svg" width="32" height="32" alt="Orca Agent mark">
+    <div>
+      <h1 class="text-sm font-semibold text-slate-100">Orca Agent</h1>
+      <p class="text-xs text-slate-400">Astra directs · qwen4 builds</p>
+    </div>
+  </div>
+
+  <div class="ws">
+    <label for="workspace">workspace</label>
+    <input id="workspace" type="text" spellcheck="false" autocomplete="off">
+    <button id="setWs" class="ghost" title="Use this folder for the next job">set</button>
+  </div>
+
+  <div class="meta">
+    <span class="chip" id="modelChip">gpt-6.3-astra</span>
+    <span class="pill idle" id="statusPill">idle</span>
+    <span class="timer" id="timer"></span>
+  </div>
+
+  <div class="actions gap-2">
+    <button id="codexToggle" class="ghost" title="Native sessions, skills, tools and models" aria-label="Open Codex panel">Codex</button>
+    <button id="historyToggle" class="ghost" title="Past jobs and their transcripts" aria-label="Open job history">History</button>
+    <button id="previewToggle" class="ghost" title="Show or hide the preview pane" aria-label="Toggle preview pane" aria-pressed="false">Preview</button>
+    <button id="settingsToggle" class="ghost" title="Director model, appearance and local builder" aria-label="Open settings">Settings</button>
+  </div>
+</header>
+
+<nav class="pane-tabs" id="paneTabs" role="tablist" aria-label="Workspace panes">
+  <button type="button" role="tab" id="paneTabDirector" aria-controls="paneDirector" aria-selected="true" data-pane="orch">Director</button>
+  <button type="button" role="tab" id="paneTabBuilder" aria-controls="paneBuilder" aria-selected="false" tabindex="-1" data-pane="worker">Builder</button>
+</nav>
+
+<section class="flowbar" id="flowbar" data-flow="idle" aria-label="Orchestration flow">
+  <div class="fb-label">
+    <span class="fb-kicker">flow</span>
+    <span class="fb-state" id="flowState">idle · waiting for a brief</span>
+  </div>
+  <div class="fb-track">
+    <div class="flow-node" id="flowYou" data-role="you">
+      <span class="fn-dot"></span><span class="fn-name">you</span><span class="fn-sub">brief</span>
+    </div>
+    <div class="flow-link" data-pair="you-director" aria-hidden="true">
+      <span class="fl-lane out"><i></i><i></i><i></i><i></i></span>
+      <span class="fl-lane back"><i></i><i></i><i></i><i></i></span>
+      <span class="fl-tag fl-out">brief →</span>
+      <span class="fl-tag fl-back">← reply</span>
+    </div>
+    <div class="flow-node" id="flowDirector" data-role="director">
+      <span class="fn-dot"></span><span class="fn-name">director</span><span class="fn-sub" id="flowDirModel">astra</span>
+    </div>
+    <div class="flow-link" data-pair="director-builder" aria-hidden="true">
+      <span class="fl-lane out"><i></i><i></i><i></i><i></i></span>
+      <span class="fl-lane back"><i></i><i></i><i></i><i></i></span>
+      <span class="fl-tag fl-out">task .md →</span>
+      <span class="fl-tag fl-back">← report</span>
+    </div>
+    <div class="flow-node" id="flowBuilder" data-role="builder">
+      <span class="fn-dot"></span><span class="fn-name">builder</span><span class="fn-sub">qwen4</span>
+    </div>
+  </div>
+</section>
+
+<main class="cols">
+  <section class="col orch" id="paneDirector" role="tabpanel" aria-labelledby="paneTabDirector" aria-label="Director">
+    <div class="colhead">
+      <div class="who">
+        <span class="dot blue"></span>
+        <h2>Director</h2>
+        <span class="sub" id="directorSub">plans · delegates · never edits</span>
+        <button type="button" id="resumeBtn" class="ghost small" title="Continue that session with a follow-up" hidden>resume</button>
+      </div>
+      <div class="usage" id="usage" title="Token use of the current / last job">
+        <span>in <b>0</b></span>
+        <span>cached <b>0</b></span>
+        <span>out <b>0</b></span>
+      </div>
+    </div>
+
+    <div class="log" id="orchLog">
+      <div class="empty mx-auto max-w-[520px] px-5 py-5" id="orchEmpty">
+        <p class="big text-xl font-semibold leading-tight text-slate-100">What should we build?</p>
+        <p class="text-sm leading-relaxed text-slate-400">The Director plans and reviews. Your local Builder writes and tests the code.</p>
+        <p class="hint">Attach or paste images in the composer. <kbd>Enter</kbd> sends; <kbd>Shift</kbd>+<kbd>Enter</kbd> adds a newline; <kbd>/</kbd> shows commands.</p>
+      </div>
+    </div>
+
+    <form class="composer" id="composer">
+      <div class="slash-menu" id="slashMenu" hidden></div>
+      <div class="followup-chip" id="followupChip" hidden>
+        <span id="followupLabel"></span>
+        <button type="button" id="followupClear" title="Stop following that session">×</button>
+      </div>
+      <div class="attach-strip" id="attachStrip" hidden></div>
+      <textarea id="brief" rows="3" placeholder="Describe the build" spellcheck="false"></textarea>
+      <div class="composer-row">
+        <div class="composer-tools">
+          <button type="button" id="attachBtn" class="ghost small" title="Attach images or audio (also paste or drop)"><span aria-hidden="true">+</span><span>Attach</span></button>
+          <span class="keyboard-hints" aria-hidden="true"><kbd>Enter</kbd> send <span>·</span> <kbd>Shift</kbd>+<kbd>Enter</kbd> newline <span>·</span> <kbd>/</kbd> commands</span>
+        </div>
+        <span class="hint" id="composerHint">Reply to continue this session</span>
+        <div class="composer-actions">
+          <button type="submit" id="runBtn" class="primary">Send</button>
+          <button type="button" id="stopBtn" class="danger" hidden>Stop</button>
+        </div>
+      </div>
+      <input type="file" id="fileInput" accept="image/*,audio/*" multiple hidden>
+    </form>
+  </section>
+
+  <section class="col worker" id="paneBuilder" role="tabpanel" aria-labelledby="paneTabBuilder" aria-label="Builder" hidden>
+    <div class="colhead">
+      <div class="who">
+        <span class="dot pink" id="workerDot"></span>
+        <h2>Builder</h2>
+        <span class="sub">qwen4 · local 3090 · live transcript</span>
+      </div>
+      <div class="mini-actions">
+        <button id="watchBuilder" class="ghost small" title="Open a live Windows Terminal tab on the builder">terminal</button>
+        <button id="stopBuilder" class="ghost small" title="Kill the local builder and stop the director turn">stop</button>
+        <button id="followBtn" class="ghost small" title="Scroll to the newest line">follow</button>
+        <button id="clearWorker" class="ghost small" title="Clear this view only">clear</button>
+      </div>
+    </div>
+
+    <div class="jobtabs" id="jobTabs" hidden role="tablist" aria-label="Builder jobs"></div>
+
+    <div class="worker-wrap">
+      <div class="workerlog rich" id="workerLog"><span class="muted">waiting for .orchestrator/builder.log…</span></div>
+      <div class="activity-bar" id="activityBar" hidden>
+        <div class="activity-primary">
+          <span class="activity-dot"></span>
+          <span id="activityText">Working</span>
+          <span class="activity-timer" id="activityTimer"></span>
+        </div>
+        <div class="activity-secondary" id="activitySecondary"></div>
+      </div>
+      <div class="report" id="reportBox" hidden>
+        <div class="report-head">
+          <span>builder report → director</span>
+          <button id="reportClose" class="ghost small">hide</button>
+        </div>
+        <div id="reportText" class="report-text md"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<aside class="drawer" id="preview" aria-label="Preview">
+  <div class="drawer-resize" id="drawerResize" title="Drag to resize"></div>
+  <div class="drawer-head">
+    <div class="drawer-title">
+      <span class="dot green" id="previewDot"></span>
+      <div>
+        <h3 id="previewLabel">no preview yet</h3>
+        <p id="previewSub">it opens itself when a page is written</p>
+      </div>
+    </div>
+    <div class="drawer-actions">
+      <label class="switch" title="Auto-open and auto-refresh when the file changes">
+        <input type="checkbox" id="autoPreview" checked>
+        <span>auto</span>
+      </label>
+      <button id="previewReload" class="ghost small" title="Reload now">reload</button>
+      <button id="previewExternal" class="ghost small" title="Open in a new tab">open</button>
+      <button id="previewClose" class="ghost small" title="Hide this pane">×</button>
+    </div>
+  </div>
+
+  <div class="drawer-tools">
+    <select id="previewPicker" title="Pick an HTML or image file in the workspace">
+      <option value="">pick a file…</option>
+    </select>
+    <span class="preview-stamp" id="previewStamp"></span>
+  </div>
+
+  <div class="media-rail" id="mediaRail" hidden>
+    <span class="rail-label">new images</span>
+    <div class="rail-items" id="railItems"></div>
+  </div>
+
+  <div class="frame-wrap" id="frameWrap">
+    <iframe id="previewFrame" title="preview"></iframe>
+    <img id="previewImg" class="preview-img" alt="" title="click to zoom" hidden>
+    <div class="frame-empty" id="frameEmpty">
+      <p>Nothing previewed yet.</p>
+      <p class="hint">When the builder writes an HTML page, it appears here and
+      refreshes each time the file changes.</p>
+    </div>
+  </div>
+</aside>
+
+<aside class="history-panel" id="historyPanel" aria-label="Job history">
+  <div class="drawer-head">
+    <div class="drawer-title">
+      <span class="dot blue"></span>
+      <div>
+        <h3>Job history</h3>
+        <p>every run on this machine · click to read</p>
+      </div>
+    </div>
+    <div class="drawer-actions">
+      <button id="historyLive" class="ghost small" title="Back to the live transcript">live</button>
+      <button id="historyClose" class="ghost small">×</button>
+    </div>
+  </div>
+  <div class="history-list" id="historyList"></div>
+</aside>
+
+<aside class="codex-panel" id="codexPanel" aria-label="Codex native panel">
+  <div class="drawer-head">
+    <div class="drawer-title">
+      <span class="dot blue"></span>
+      <div>
+        <h3>Codex</h3>
+        <p id="cxSub">native app-server · sessions · skills · tools</p>
+      </div>
+    </div>
+    <div class="drawer-actions">
+      <button id="cxCompact" class="ghost small" title="Compact the current thread (native)">compact</button>
+      <button id="codexClose" class="ghost small">×</button>
+    </div>
+  </div>
+  <div class="tabs" id="cxTabs">
+    <button data-tab="status" class="active">status</button>
+    <button data-tab="sessions">sessions</button>
+    <button data-tab="skills">skills</button>
+    <button data-tab="tools">tools</button>
+    <button data-tab="models">models</button>
+  </div>
+  <div class="codex-body">
+    <section class="cx-tab" id="cxStatus">
+      <div class="cx-actions"><button id="cxRefreshStatus" class="ghost small">refresh</button></div>
+      <div id="cxStatusBody" class="cx-list"><p class="hint">loading…</p></div>
+    </section>
+    <section class="cx-tab" id="cxSessions" hidden>
+      <div class="cx-actions"><button id="cxRefreshSessions" class="ghost small">refresh</button></div>
+      <div id="cxSessionList" class="cx-list"><p class="hint">loading…</p></div>
+    </section>
+    <section class="cx-tab" id="cxSkills" hidden>
+      <div class="cx-actions"><button id="cxRefreshSkills" class="ghost small">refresh</button></div>
+      <div id="cxSkillList" class="cx-list"><p class="hint">loading…</p></div>
+      <details class="cx-form">
+        <summary>save a new skill</summary>
+        <input id="cxSkillName" placeholder="skill-name" spellcheck="false">
+        <input id="cxSkillDesc" placeholder="one-line description" spellcheck="false">
+        <textarea id="cxSkillBody" rows="5" placeholder="the playbook: steps, commands, gotchas" spellcheck="false"></textarea>
+        <button id="cxSkillSave" class="primary small">save skill</button>
+        <p class="hint" id="cxSkillMsg"></p>
+      </details>
+    </section>
+    <section class="cx-tab" id="cxTools" hidden>
+      <div class="cx-actions">
+        <button id="cxRefreshTools" class="ghost small">refresh</button>
+        <button id="cxReloadMcp" class="ghost small" title="config/mcpServer/reload">reload MCP</button>
+      </div>
+      <div id="cxToolsBody" class="cx-list"><p class="hint">loading…</p></div>
+    </section>
+    <section class="cx-tab" id="cxModels" hidden>
+      <div class="cx-actions"><button id="cxRefreshModels" class="ghost small">refresh</button></div>
+      <div id="cxModelList" class="cx-list"><p class="hint">loading…</p></div>
+    </section>
+  </div>
+</aside>
+
+<aside class="settings-panel" id="settingsPanel" aria-label="Settings">
+  <div class="drawer-head">
+    <div class="drawer-title">
+      <span class="dot pink"></span>
+      <div>
+        <h3>Settings</h3>
+        <p>director model · skin · flow · local builder</p>
+      </div>
+    </div>
+    <div class="drawer-actions">
+      <button id="settingsClose" class="ghost small">×</button>
+    </div>
+  </div>
+  <div class="settings-body">
+    <section class="set-sec">
+      <h4>Orchestrator agent</h4>
+      <p class="hint">Which Codex model runs the director. Astra is the default; a change applies from the next turn.</p>
+      <div class="set-row">
+        <select id="setModel" title="Director model"></select>
+        <button id="setModelApply" class="primary small" type="button">use</button>
+      </div>
+      <input id="setModelCustom" placeholder="or type a model id, e.g. gpt-6.3-astra" spellcheck="false" autocomplete="off">
+      <p class="hint" id="setModelMsg"></p>
+    </section>
+    <section class="set-sec">
+      <h4>Skin</h4>
+      <div class="skin-grid" id="setSkins">
+        <button type="button" class="skin-opt on" data-skin="midnight"><span class="skin-sw sw-midnight"></span>Midnight</button>
+        <button type="button" class="skin-opt" data-skin="terminal"><span class="skin-sw sw-terminal"></span>Terminal</button>
+        <button type="button" class="skin-opt" data-skin="cyberpunk"><span class="skin-sw sw-cyber"></span>Cyberpunk</button>
+      </div>
+    </section>
+    <section class="set-sec">
+      <h4>Flow strip</h4>
+      <p class="hint">The route under the top bar (you → director → builder). Its packets move only when something happens, then stop; off hides the strip completely.</p>
+      <label class="savings-switch flex items-center gap-2.5 cursor-pointer">
+        <input type="checkbox" id="setFlow" checked aria-label="Show flow strip">
+        <span class="switch-track"><span class="switch-thumb"></span></span>
+        <span class="savings-label text-xs text-slate-200">Flow strip</span>
+        <span class="savings-desc text-[10px] text-slate-500">Show route under top bar</span>
+      </label>
+    </section>
+    <section class="set-sec">
+      <h4>Builder terminal</h4>
+      <p class="hint">Run each builder step in its own Windows Terminal tab (<code>qwen-hyper · job</code>) — the real process, so you can watch it work. Off runs it hidden; the Builder column still shows the transcript either way.</p>
+      <label class="savings-switch flex items-center gap-2.5 cursor-pointer">
+        <input type="checkbox" id="setBuilderTerminal" checked aria-label="Builder terminal">
+        <span class="switch-track"><span class="switch-thumb"></span></span>
+        <span class="savings-label text-xs text-slate-200">Builder terminal</span>
+        <span class="savings-desc text-[10px] text-slate-500">Run builder in its own terminal tab</span>
+      </label>
+    </section>
+    <section class="set-sec">
+      <h4>Local builder model</h4>
+      <p class="hint">Detect finds model servers running on this PC — their ports and processes, not a fixed list — and can also sweep the tailnet and LAN. Pick a model and the builder uses it from the next task. The server must speak the OpenAI Responses API (vLLM, Ollama 0.13.3+); the builder stays on Codex CLI.</p>
+      <div class="set-row">
+        <input id="setLocalUrl" placeholder="or type a server url, e.g. http://127.0.0.1:11434" spellcheck="false" autocomplete="off">
+        <button id="setLocalProbe" class="primary small" type="button">detect</button>
+      </div>
+      <label class="savings-switch flex items-center gap-2.5 cursor-pointer">
+        <input type="checkbox" id="setLocalNetwork" aria-label="Scan network">
+        <span class="switch-track"><span class="switch-thumb"></span></span>
+        <span class="savings-label text-xs text-slate-200">Network scan</span>
+        <span class="savings-desc text-[10px] text-slate-500">Sweep tailnet and LAN (~20 s)</span>
+      </label>
+      <p class="hint" id="setLocalSaved"></p>
+      <div class="local-list" id="setLocalList"><p class="hint">click detect to find local model servers</p></div>
+    </section>
+    <section class="set-sec">
+      <h4>Vision model <span class="hint">(optional — the eyes for shots)</span></h4>
+      <p class="hint">A text-only builder cannot judge a screenshot, and a local director cannot open one. Pick a vision model and every new screenshot is described to the director before it decides; the eyes gate counts that as a look. Vision models never appear in the builder list.</p>
+      <p class="hint" id="setVisionSaved"></p>
+      <div class="local-list" id="setVisionList"><p class="hint">click detect above to find one</p></div>
+    </section>
+    <section class="set-sec" id="setSavingsSec">
+      <h4>Savings</h4>
+      <p class="hint text-xs leading-relaxed text-slate-400">Reduce token waste in the builder pipeline. Low (all off) keeps the current workflow; High turns everything on. The slider sets the first N features in order; toggle individually for custom combinations. Some features are prompt-only and may not guarantee savings.</p>
+      <div class="savings-slider-row flex items-center gap-3 mt-1">
+        <span class="text-[10px] text-slate-500 shrink-0">Low</span>
+        <input type="range" id="savingsSlider" min="0" max="7" value="0" step="1"
+               class="savings-slider flex-1" aria-label="Savings level" aria-valuemin="0" aria-valuemax="7" aria-valuenow="0">
+        <span class="text-[10px] text-slate-500 shrink-0">High</span>
+        <span id="savingsCount" class="savings-count text-xs font-mono text-mint-400 tabular-nums">0/7</span>
+      </div>
+      <div class="savings-switches flex flex-col gap-1.5 mt-2" id="savingsSwitches">
+        <label class="savings-switch flex items-center gap-2.5 cursor-pointer">
+          <input type="checkbox" class="savings-cb" data-key="freshTrace" aria-label="Fresh trace">
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+          <span class="savings-label text-xs text-slate-200">Fresh trace</span>
+          <span class="savings-desc text-[10px] text-slate-500">Scope resumed traces to current step</span>
+        </label>
+        <label class="savings-switch flex items-center gap-2.5 cursor-pointer">
+          <input type="checkbox" class="savings-cb" data-key="compactReports" aria-label="Compact reports">
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+          <span class="savings-label text-xs text-slate-200">Compact reports</span>
+          <span class="savings-desc text-[10px] text-slate-500">Trim repetitive tool output sent to director</span>
+        </label>
+        <label class="savings-switch flex items-center gap-2.5 cursor-pointer">
+          <input type="checkbox" class="savings-cb" data-key="selectiveShots" aria-label="Selective shots">
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+          <span class="savings-label text-xs text-slate-200">Selective shots</span>
+          <span class="savings-desc text-[10px] text-slate-500">Deduplicate redundant screenshot evidence</span>
+        </label>
+        <label class="savings-switch flex items-center gap-2.5 cursor-pointer">
+          <input type="checkbox" class="savings-cb" data-key="taskTemplates" aria-label="Task templates">
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+          <span class="savings-label text-xs text-slate-200">Task templates</span>
+          <span class="savings-desc text-[10px] text-slate-500">Reusable concise builder instructions</span>
+        </label>
+        <label class="savings-switch flex items-center gap-2.5 cursor-pointer">
+          <input type="checkbox" class="savings-cb" data-key="localPlanning" aria-label="Local planning">
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+          <span class="savings-label text-xs text-slate-200">Local planning</span>
+          <span class="savings-desc text-[10px] text-slate-500">Delegate investigation to builder in brief</span>
+        </label>
+        <label class="savings-switch flex items-center gap-2.5 cursor-pointer">
+          <input type="checkbox" class="savings-cb" data-key="repoMap" aria-label="Repo map">
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+          <span class="savings-label text-xs text-slate-200">Repo map</span>
+          <span class="savings-desc text-[10px] text-slate-500">Supply bounded workspace file map to builder</span>
+        </label>
+        <label class="savings-switch flex items-center gap-2.5 cursor-pointer">
+          <input type="checkbox" class="savings-cb" data-key="localRepair" aria-label="Local repair">
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+          <span class="savings-label text-xs text-slate-200">Local repair</span>
+          <span class="savings-desc text-[10px] text-slate-500">One targeted correction before reporting failure</span>
+        </label>
+      </div>
+      <p class="hint text-[10px] text-slate-500 mt-1" id="savingsMsg"></p>
+    </section>
+  </div>
+</aside>
+
+<footer class="statusbar" id="statusbar">
+  <div class="sb-left">
+    <span class="sb-job" id="sbJob">idle</span>
+    <span class="sb-time" id="sbTime"></span>
+  </div>
+  <div class="sb-mid" title="Tokens the director re-sends on the latest call: cached share and fresh share of the context window">
+    <span class="ctxlabel">context</span>
+    <div class="ctxbar"><i class="ctx-total" id="ctxTotal"></i><i class="ctx-fresh" id="ctxFresh"></i></div>
+    <span class="sb-num" id="ctxText">0 / 272k</span>
+  </div>
+  <div class="sb-right">
+    <span title="Director throughput">dir <b id="sbDirTps">—</b></span>
+    <span class="sep">·</span>
+    <span title="Builder throughput">qwen4 <b id="sbBuilderTps">—</b></span>
+    <span class="sep telemetry-extra">·</span>
+    <span class="telemetry-extra" title="Plan usage">gpt <b id="sbLimits">5h — · wk —</b></span>
+    <span class="sep">·</span>
+    <span class="sb-num" id="sbWin">272k window</span>
+  </div>
+</footer>
+
+<div class="tooltip" id="tooltip" hidden></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
