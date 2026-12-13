@@ -56,6 +56,11 @@ RUN_CAP = 60 * 50            # a run that goes this long is lost
 POLL = 0.5
 TAB_TITLE = "qwen-hyper \u00b7 orca-harness"
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+# Self-heal is process-level only: it never edits code or the workspace, it writes a marker under
+# .orchestrator, logs a receipt and lets Leon/the harness act. "off" disables all of it.
+SELF_HEAL = (os.environ.get("ORCH_SELF_HEAL") or "process").strip().lower()
+STALL_SECS = float(os.environ.get("ORCH_STALL_SECS") or 300)   # builder.log silent this long = stalled
+STALL_EVERY = 5.0      # sample cadence; long enough to stay cheap, short enough to notice a stall
 
 STATUS = re.compile(r"unsupported call|Invalid base64|Process exited with code [1-9]|"
                     r"exit code [1-9]\b|Traceback \(most recent call last\)|HTTP [45]\d\d|"
@@ -116,6 +121,17 @@ def write_json(path: str, data: dict) -> None:
             json.dump(data, fh, indent=2)
     except OSError as exc:
         print("[builder] could not write %s: %s" % (path, exc))
+
+
+def read_queue(path: str) -> list:
+    """The builder queue is a JSON ARRAY, and read_json above only returns dicts - which
+    is why a queued step never popped (2026-12-14). Never read the queue with read_json."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
 
 
 # --------------------------------------------------- the chosen local builder model
@@ -481,16 +497,23 @@ def set_title(text: str) -> None:
 
 
 # ------------------------------------------------------------- tab markers
+# One tab serves the whole folder, so its markers are FLAT (.orchestrator/, not per job):
+# the launcher and the tab must always agree on where the queue and the "a step is
+# running" lock live, whatever current-job.txt happens to say at that moment.
 def tab_ready(workdir: str) -> str:
-    return os.path.join(orch_dir(workdir), "builder-tab.ready.json")
+    return os.path.join(orch_root(workdir), "builder-tab.ready.json")
 
 
 def tab_request(workdir: str) -> str:
-    return os.path.join(orch_dir(workdir), "builder-request.json")
+    return os.path.join(orch_root(workdir), "builder-request.json")
 
 
 def tab_active(workdir: str) -> str:
-    return os.path.join(orch_dir(workdir), "builder-active.json")
+    return os.path.join(orch_root(workdir), "builder-active.json")
+
+
+def queue_path(workdir: str) -> str:
+    return os.path.join(orch_root(workdir), "builder-queue.json")
 
 
 def result_path(workdir: str) -> str:
@@ -501,19 +524,47 @@ def done_path(workdir: str) -> str:
     return os.path.join(orch_dir(workdir), "builder-done.txt")
 
 
+def stall_path(workdir: str) -> str:
+    return os.path.join(orch_root(workdir), "builder-stall.json")
+
+
+def self_heal_on() -> bool:
+    return SELF_HEAL != "off"
+
+
+def heal_receipt(workdir: str, job: str, action: str, reason: str, outcome: str) -> None:
+    """One line per recovery attempt, in .orchestrator/log.md only. Never required for a run to work."""
+    if not self_heal_on():
+        return
+    try:
+        with open(os.path.join(orch_root(workdir), "log.md"), "a", encoding="utf-8") as fh:
+            fh.write("- %s | job %s | %s | %s | %s\n"
+                     % (time.strftime("%Y-%m-%d %H:%M:%S"), job or "-", action, reason, outcome))
+    except OSError:
+        pass
+
+
 def tab_is_live(workdir: str) -> bool:
     ready = read_json(tab_ready(workdir))
     if not ready:
         return False
     if os.path.normcase(str(ready.get("workdir") or "")) != os.path.normcase(workdir):
         return False
+    # A marker left by an install that has since been renamed or deleted (orch-lab ->
+    # orca-harness, 2026-12-14) names a pid that is alive but cannot serve: its script
+    # is gone. Treat that as no tab, so ensure_tab opens a clean one instead of handing
+    # the next step to a ghost.
+    script = str(ready.get("script") or "")
+    if not script or not os.path.isfile(script):
+        return False
+    if os.path.normcase(script) != os.path.normcase(os.path.abspath(__file__)):
+        return False
     return pid_alive(int(ready.get("pid") or 0))
 
 
 def tab_title(workdir: str) -> str:
-    """One tab says which job it is. The job id is the only stable name we have."""
-    job = current_job(workdir)
-    return ("orca \u00b7 " + job) if job else TAB_TITLE
+    """One tab serves the whole folder, so its title names the harness, not a job."""
+    return TAB_TITLE
 
 
 def write_tab_shim(workdir: str) -> str:
@@ -521,7 +572,6 @@ def write_tab_shim(workdir: str) -> str:
     os.makedirs(os.path.dirname(shim), exist_ok=True)
     py = os.path.abspath(sys.executable)
     script = os.path.abspath(__file__)
-    job = current_job(workdir)
 
     def q(p: str) -> str:
         return '"' + p.replace('"', '""') + '"'
@@ -531,22 +581,16 @@ def write_tab_shim(workdir: str) -> str:
         'set "CODEX_HOME=%s"' % codex_home(),
         'set "LOCAL_API_KEY=%s"' % (os.environ.get("LOCAL_API_KEY") or "local"),
         "cd /d %s" % q(workdir),
+        "%s %s --tab %s" % (q(py), q(script), q(workdir)),
     ]
-    if job:
-        # Pinned for the life of this tab: the harness's current-job.txt moves on to
-        # the next job, and this tab must keep serving the one it was opened for.
-        lines.append('set "ORCH_JOB=%s"' % job)
-        lines.append("%s %s --tab %s --job %s" % (q(py), q(script), q(workdir), q(job)))
-    else:
-        lines.append("%s %s --tab %s" % (q(py), q(script), q(workdir)))
     with open(shim, "w", encoding="utf-8", newline="\r\n") as fh:
         fh.write("\n".join(lines) + "\n")
     return shim
 
 
 def ensure_tab(workdir: str) -> bool:
-    """A tab per job. A live tab for this job is reused; a finished job's tab is left
-    alone (its transcript stays readable) and the new job gets its own."""
+    """The one builder tab for this folder. A live tab is reused; a dead one (or a
+    marker pointing at a script that no longer exists) is replaced once."""
     if tab_is_live(workdir):
         return True
     try:
@@ -1033,12 +1077,67 @@ def run_request(workdir: str, req: dict) -> None:
         proc = subprocess.Popen(tui_argv(workdir, resume, prompt), cwd=workdir,
                                 env=env_for_builder())
         deadline = time.time() + RUN_CAP
+        step_start = time.time()
+        stall_file = stall_path(workdir)
+        try:
+            os.remove(stall_file)          # a marker from an earlier step is not this one
+        except OSError:
+            pass
+        log_file = os.path.join(orch_dir(workdir), "builder.log")
+        try:
+            rollout = find_rollout(codex_home(), since, workdir, resume)
+        except Exception:
+            rollout = None
+        last_size, last_mtime = -1, 0.0
+        last_change = step_start
+        last_check = 0.0
+        stalled = False
         while time.time() < deadline:
             if os.path.exists(done_path(workdir)):
                 time.sleep(1.2)          # let the final frame land before closing
                 break
             if proc.poll() is not None:
                 break
+            now = time.time()
+            if now - last_check >= STALL_EVERY:
+                last_check = now
+                try:
+                    size = os.path.getsize(log_file)
+                except OSError:
+                    size = 0
+                mt = last_mtime
+                if rollout:
+                    try:
+                        mt = os.path.getmtime(rollout)
+                    except OSError:
+                        pass
+                if size != last_size or mt != last_mtime:
+                    last_size, last_mtime = size, mt
+                    last_change = now
+                    if stalled:            # output came back: the marker has done its job
+                        stalled = False
+                        try:
+                            os.remove(stall_file)
+                        except OSError:
+                            pass
+                        print("[builder] stall marker cleared: output resumed", flush=True)
+                elif self_heal_on() and not stalled and now - last_change >= STALL_SECS:
+                    # Process-level recovery only: say it, write a marker the harness can read, log a
+                    # receipt. Never kill the TUI: an earlier guard killed healthy runs (2026-12-14).
+                    stalled = True
+                    write_json(stall_file, {
+                        "at": round(now, 3),
+                        "elapsed": round(now - step_start, 1),
+                        "lastBytes": int(size),
+                        "lastChange": round(last_change, 3),
+                        "job": job,
+                    })
+                    mins = max(1, int((now - last_change) // 60))
+                    print("[builder] stalled: no output for %dm still running, not killed" % mins,
+                          flush=True)
+                    heal_receipt(workdir, job, "stall",
+                                 "no builder.log or rollout growth for %.0fs" % STALL_SECS,
+                                 "marker written; TUI left running")
             time.sleep(POLL)
         if proc.poll() is None:
             proc.terminate()
@@ -1046,37 +1145,40 @@ def run_request(workdir: str, req: dict) -> None:
             write_done(workdir, 1)
     finally:
         try:
+            os.remove(stall_path(workdir))
+        except OSError:
+            pass
+        try:
             os.remove(tab_active(workdir))
         except OSError:
             pass
 
 
 def dispatcher(workdir: str, job: str = "") -> int:
-    """One tab, one job: wait for requests, run each TUI here, repeat. Never exits."""
+    """One tab, one queue: pop one step, run it to completion, then the next. Never two
+    Codex TUIs in the workdir at once. `job` is kept in the signature for old callers; the
+    tab itself is no longer pinned to a job."""
     workdir = os.path.abspath(workdir)
-    # Pin this tab to its job before anything resolves a path, so every marker it
-    # writes belongs to this job and no other tab can ever read it.
-    if job:
-        os.environ["ORCH_JOB"] = job
     os.makedirs(orch_dir(workdir), exist_ok=True)
     write_json(tab_ready(workdir), {"pid": os.getpid(), "workdir": workdir,
+                                    "script": os.path.abspath(__file__),
                                     "started": time.time()})
-    # Ignore any request left by an earlier tab; only a newer one is for us.
-    last = float(read_json(tab_request(workdir)).get("seq") or 0)
     try:
         while True:
-            req = read_json(tab_request(workdir))
-            seq = float(req.get("seq") or 0)
-            if seq > last:
-                last = seq
-                # An orphaned builder from a crashed dispatcher would hold the folder;
-                # no request is active, so it is safe to clear it now.
-                if not os.path.exists(tab_active(workdir)):
-                    orphan = builder_pids(workdir)
-                    if orphan:
-                        print("[builder] clearing orphaned builder pid(s): %s" % orphan, flush=True)
-                        kill_pids(orphan)
+            queue = read_queue(queue_path(workdir))
+            if isinstance(queue, list) and queue and not os.path.exists(tab_active(workdir)):
+                req = queue.pop(0)
+                write_json(queue_path(workdir), queue)
+                item_job = str(req.get("job") or "")
+                # The tab serves the whole folder, but this STEP's log, report and shots
+                # belong to its own job folder: pin it for the length of the run only.
+                if item_job:
+                    os.environ["ORCH_JOB"] = item_job
+                heal_receipt(workdir, item_job, "pop",
+                             "%d item(s) left after this" % len(queue), "running")
                 run_request(workdir, req)
+                heal_receipt(workdir, item_job, "finish", "step ended",
+                             "queue empty" if not queue else "next step follows")
             time.sleep(0.5)
     finally:
         try:
@@ -1098,10 +1200,6 @@ def launcher(task: str, workdir: str) -> int:
     if job:
         os.environ["ORCH_JOB"] = job
     os.makedirs(orch_dir(workdir), exist_ok=True)
-    if os.path.exists(tab_active(workdir)):
-        print("[builder busy] a step is already running for job %s in %s. The harness will "
-              "send its report when it finishes; do not start another." % (job, workdir))
-        return 3
     enabled = True
     try:
         with open(os.path.join(orch_root(workdir), "builder-terminal.json"), "r",
@@ -1123,13 +1221,19 @@ def launcher(task: str, workdir: str) -> int:
     clear_report(os.path.join(orch_dir(workdir), "builder-report.md"))
 
     if enabled and os.name == "nt" and ensure_tab(workdir):
-        write_json(tab_request(workdir), {
-            "seq": time.time_ns(), "task": task, "resume": resume,
-            "since": since, "job": job,
-        })
-        print("[builder started] qwen-hyper \u00b7 %s is running in its own builder tab; "
+        queue = read_queue(queue_path(workdir))
+        if not isinstance(queue, list):
+            queue = []
+        queue.append({"seq": time.time_ns(), "task": task, "resume": resume,
+                      "since": since, "job": job, "added": time.time()})
+        write_json(queue_path(workdir), queue)
+        # The flat "last step" pointer the harness's retry button reads. One step at a
+        # time, so the newest task is the one to repeat if a run stalls.
+        write_json(os.path.join(orch_root(workdir), "builder-last-task.json"),
+                   {"task": task, "resume": resume, "job": job, "at": time.time()})
+        print("[builder queued] qwen-hyper \u00b7 %s is #%d in the builder tab's queue; "
               "the harness will send the report, trace and shots when it finishes. "
-              "Do not run another builder step now." % job, flush=True)
+              "Do not run another builder step now." % (job, len(queue)), flush=True)
         return 0
 
     # No tab: run hidden, detached, and let the harness deliver the result.

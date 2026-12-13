@@ -13,7 +13,8 @@ const els = {
   fileInput: $("fileInput"), followupChip: $("followupChip"), followupLabel: $("followupLabel"),
   followupClear: $("followupClear"), directorSub: $("directorSub"), resumeBtn: $("resumeBtn"),
   workerLog: $("workerLog"), workerDot: $("workerDot"), followBtn: $("followBtn"),
-  jobTabs: $("jobTabs"),
+  builderMeta: $("builderMeta"), bElapsed: $("bElapsed"), bLast: $("bLast"),
+  bStall: $("bStall"), bRetry: $("bRetry"),
   paneBuilder: $("paneBuilder"), paneDirector: $("paneDirector"),
   paneTabBuilder: $("paneTabBuilder"), paneTabDirector: $("paneTabDirector"),
   clearWorker: $("clearWorker"), stopBuilder: $("stopBuilder"), slashMenu: $("slashMenu"),
@@ -71,6 +72,10 @@ const ui = {
   // screen and the live stream must not repaint them (Leon 2026-12-14).
   pinnedJob: "",
   jobsSeen: [],
+  // Builder step readout (Leon 2026-12-14: one tab, no job strip, show elapsed and last output).
+  stepStartedAt: 0,
+  lastOutputAt: 0,
+  stepJobId: "",
   timerId: 0,
   attachments: [],
   historyMode: false,
@@ -508,16 +513,16 @@ window.addEventListener("blur", hideTip);
 // -------------------------------------------------------------------- job UI
 const FLOW_LABEL = {
   idle: "idle · waiting for a brief",
-  brief: "brief in · director reading it",
-  plan: "director writing the task file",
-  build: "builder working · qwen4",
-  report: "report back · director reviewing",
-  reply: "reply · director answering you",
+  brief: "brief in · orchestrator reading it",
+  plan: "orchestrator writing the task file",
+  build: "worker working · qwen4",
+  report: "report back · orchestrator reviewing",
+  reply: "reply · orchestrator answering you",
 };
 const FLOW_NODES = {
-  idle: [], brief: ["you", "director"], plan: ["director"],
-  build: ["director", "builder"], report: ["builder", "director"],
-  reply: ["director", "you"],
+  idle: [], brief: ["you", "orchestrator"], plan: ["orchestrator"],
+  build: ["orchestrator", "worker"], report: ["worker", "orchestrator"],
+  reply: ["orchestrator", "you"],
 };
 function setFlow(state) {
   const s = FLOW_LABEL[state] ? state : "idle";
@@ -954,7 +959,36 @@ function echoBrief(job, text, pendingTurnId) {
                     (el.textContent || "").trim().endsWith(want));
     if (unclaimed) {
       unclaimed.dataset.job = String(job.id);
+      // Confirmed: drop the pending marker so a later echo carrying a different
+      // id cannot re-adopt this row (that collapsed two deliberate sends into one).
+      delete unclaimed.dataset.pendingTurn;
+      delete unclaimed.dataset.steerTurn;
       return unclaimed;
+    }
+    // The optimistic row may already be claimed by the POST id, but a follow-up that
+    // fell back to a resume start (server.steer -> start_job) carries a NEW job id for
+    // the same words. The id check above misses it, the pending-turn check misses it and
+    // the :not([data-job]) adoption above cannot reach a claimed row, so a second
+    // identical bubble appeared. Reconcile the one-to-one scoped pending match by the
+    // SAME brief text even when its data-job differs, then re-tag it. Two deliberate
+    // consecutive sends keep distinct ids/turns, so they never share a pending marker
+    // and stay separate; this never dedupes by text alone.
+    const claimed = [...document.querySelectorAll("#orchLog .msg.briefmsg[data-job]")]
+      .find((el) => el.dataset.job !== String(job.id) &&
+                    (el.dataset.pendingTurn || el.dataset.steerTurn) &&
+                    (el.dataset.text || el.textContent || "").trim() === want);
+    if (claimed) {
+      claimed.dataset.job = String(job.id);
+      if (ui.pendingTurnId && claimed.dataset.pendingTurn === ui.pendingTurnId) {
+        ui.pendingTurnId = null;
+      }
+      // Confirmed: clear the pending/steer marker. The row is no longer an
+      // optimistic candidate, so a second deliberate send with its own id stays
+      // its own row instead of being re-matched here. (The resume fallback
+      // retires queued steercards anyway, so the steer-card link is already gone.)
+      delete claimed.dataset.pendingTurn;
+      delete claimed.dataset.steerTurn;
+      return claimed;
     }
   }
   return addBriefMessage(brief, job.attachments || [], job.id, candidate || undefined);
@@ -1436,6 +1470,7 @@ function renderWorker() {
 
 function appendWorker(text) {
   if (!text) return;
+  ui.lastOutputAt = Date.now();       // the header's "last output Ns ago" is this line's arrival
   ui.workerText = (ui.workerText || "") + text;
   if (ui.workerText.length > 320000) ui.workerText = ui.workerText.slice(-240000);
   scheduleWorkerRender();
@@ -1443,6 +1478,7 @@ function appendWorker(text) {
 
 function resetWorker(text) {
   ui.workerText = String(text || "");
+  if (ui.workerText.trim()) ui.lastOutputAt = Date.now();
   ui.workerOpen = new Set();
   ui.follow = true;
   renderWorker();
@@ -1455,13 +1491,9 @@ function showReport(text) {
   els.reportBox.hidden = !clean;
 }
 
-// ---------------------------------------------------------------- job tabs
-// One tab per job, numbered. Old tabs close themselves once there are more than
-// MAX_JOB_TABS, oldest first, so the strip never grows (Leon 2026-12-14). The brief
-// lives in the tooltip; the running job's tab carries the dot and is the way back live.
-const MAX_JOB_TABS = 5;
-
-// The session the tabs belong to: the thread being viewed (history/follow-up) or the
+// ------------------------------------------------------------ builder readout
+// One builder tab, one queue: the strip of numbered job tabs is gone (Leon 2026-12-14),
+// so this is just the step's status line. The session the readout belongs to: the thread
 // one the current job runs on. Jobs from another director session are never shown.
 function currentThread() {
   if (ui.steerThread) return ui.steerThread;
@@ -1469,66 +1501,74 @@ function currentThread() {
   return "";
 }
 
-function renderJobTabs(jobs) {
-  if (!els.jobTabs) return;
+/* The builder is ONE tab now (Leon 2026-12-14): no job strip, just this step's own
+   readout - elapsed, last output, and a stalled warning with a retry. */
+const STALL_AFTER_MS = 5 * 60 * 1000;
+
+function renderBuilderMeta(jobs) {
+  if (!els.builderMeta) return;
   const everything = Array.isArray(jobs) ? jobs : [];
-  // No job on screen yet (a fresh reload): the newest job's thread is the session.
-  const newest = everything.slice().sort((a, b) => (b.seq || 0) - (a.seq || 0))[0];
-  const thread = currentThread() || (newest && newest.thread_id) || "";
-  const all = everything.filter((j) => thread && j.thread_id === thread);
-  const live = all.find((j) => j.status === "starting" || j.status === "running" ||
-                                j.status === "stopping");
-  // Finished jobs of THIS session, newest first, capped; a pinned one is kept so a
-  // view never vanishes under you.
-  let shown = all.filter((j) => j !== live)
-                 .sort((a, b) => (b.seq || 0) - (a.seq || 0))
-                 .slice(0, MAX_JOB_TABS);
-  if (ui.pinnedJob && !shown.some((j) => j.id === ui.pinnedJob)) {
-    const pin = all.find((j) => j.id === ui.pinnedJob);
-    if (pin) shown = shown.concat([pin]);
+  const job = ui.job || null;
+  const id = job ? job.id : "";
+  if (id !== ui.stepJobId) {          // a new step: restart the clock, drop a stale "last output"
+    ui.stepJobId = id;
+    ui.stepStartedAt = job && job.started ? job.started * 1000 : 0;
+    ui.lastOutputAt = 0;
   }
-  ui.jobsSeen = shown;
-  els.jobTabs.innerHTML = "";
-  if (!live && !shown.length) {
-    els.jobTabs.hidden = true;      // nothing to show: no dot, no numbers
-    return;
-  }
-  els.jobTabs.hidden = false;
-  if (live) {
-    const chip = document.createElement("button");
-    chip.type = "button";
-    chip.className = "jobtab live" + (ui.pinnedJob ? "" : " on");
-    chip.textContent = "\u25cf";                  // running now
-    chip.title = "live \u00b7 " + (live.label || live.id);
-    chip.setAttribute("aria-label", "Follow the running job");
-    chip.addEventListener("click", () => goLive());
-    els.jobTabs.appendChild(chip);
-  }
-  // Oldest first, numbered 1..n (a closed tab renumbers the rest, like a terminal);
-  // the job id stays in data-job and the brief in the tooltip.
-  const ordered = shown.slice().sort((a, b) => (a.seq || 0) - (b.seq || 0));
-  ordered.forEach((j, i) => {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = "jobtab " + (j.status || "");
-    if (j.id === ui.pinnedJob) b.classList.add("on");
-    b.dataset.job = j.id;
-    b.textContent = String(i + 1);
-    b.title = (j.label || j.id) + "\n" + (j.status || "") + " \u00b7 " + j.id;
-    if (j.status === "queued") {
-      b.classList.add("queued");
-      b.addEventListener("click", () => addLine("raw", "queued \u00b7 " +
-                                                      (j.label || j.id) +
-                                                      " \u2014 starts after the current job"));
-    } else {
-      b.addEventListener("click", () => {
-        if (j.id === ui.pinnedJob) goLive();     // click it again to come back
-        else pinJob(j.id);
-      });
-    }
-    els.jobTabs.appendChild(b);
-  });
+  ui.jobsSeen = everything;
+  paintBuilderMeta();
 }
+
+function clockSpan(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return s + "s";
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + "m " + String(s % 60).padStart(2, "0") + "s";
+  return Math.floor(m / 60) + "h " + String(m % 60).padStart(2, "0") + "m";
+}
+
+function paintBuilderMeta() {
+  if (!els.bElapsed) return;
+  const job = ui.job;
+  const running = !!(job && ["starting", "running", "stopping"].indexOf(job.status) !== -1);
+  const now = Date.now();
+  els.bElapsed.textContent = running && ui.stepStartedAt
+    ? "step " + clockSpan(now - ui.stepStartedAt)
+    : "idle";
+  if (els.bLast) {
+    if (ui.lastOutputAt) els.bLast.textContent = "last output " + clockSpan(now - ui.lastOutputAt) + " ago";
+    else els.bLast.textContent = running ? "waiting for output" : "no output yet";
+  }
+  const quiet = running && ui.lastOutputAt && (now - ui.lastOutputAt) > STALL_AFTER_MS;
+  if (els.bStall) {
+    els.bStall.hidden = !quiet;
+    if (quiet) els.bStall.textContent = "stalled " + clockSpan(now - ui.lastOutputAt);
+  }
+  if (els.bRetry) {
+    els.bRetry.hidden = !quiet;
+    els.bRetry.disabled = !!ui.retrying;
+  }
+}
+
+async function retryBuilderStep() {
+  if (ui.retrying) return;
+  ui.retrying = true;
+  paintBuilderMeta();
+  try {
+    const res = await fetch("/api/builder/retry", { method: "POST" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) addLine("raw", "retry: " + (data.error || ("HTTP " + res.status)));
+    else addLine("raw", "retry queued \u00b7 " + (data.task || "the same step"));
+  } catch (err) {
+    addLine("raw", "retry failed: " + err);
+  } finally {
+    ui.retrying = false;
+    paintBuilderMeta();
+  }
+}
+
+if (els.bRetry) els.bRetry.addEventListener("click", retryBuilderStep);
+setInterval(paintBuilderMeta, 1000);
 
 function shortJob(id) {
   // 20261214-013944-acc6a7 -> 013944
@@ -1543,7 +1583,7 @@ function fetchTabs() {
     try {
       const res = await fetch("/api/state", { cache: "no-store" });
       const st = await res.json();
-      renderJobTabs(st.jobs || []);
+      renderBuilderMeta(st.jobs || []);
     } catch (err) {
       console.warn("tabs failed", err);
     }
@@ -1560,7 +1600,7 @@ async function pinJob(id) {
     els.directorSub.textContent = "viewing job " + shortJob(id) + " \u00b7 read-only";
     resetWorker(data.worker ? data.worker.text : "");
     showReport(data.report || "");
-    renderJobTabs(ui.jobsSeen);
+    renderBuilderMeta(ui.jobsSeen);
   } catch (err) {
     addLine("error", String(err));
   }
@@ -1570,7 +1610,7 @@ function goLive() {
   if (!ui.pinnedJob) return;
   ui.pinnedJob = "";
   els.directorSub.textContent = "";
-  renderJobTabs(ui.jobsSeen);
+  renderBuilderMeta(ui.jobsSeen);
   fetchState();
 }
 
@@ -2543,7 +2583,7 @@ async function fetchState() {
     }
     if (!ui.freshSession && st.worker && st.worker.text && (!ui.workerText || !st.running) && !ui.pinnedJob) resetWorker(st.worker.text);
     if (!ui.freshSession && st.report && !ui.pinnedJob) showReport(st.report);
-    renderJobTabs(st.jobs || []);
+    renderBuilderMeta(st.jobs || []);
     const selectedRecently = Date.now() - (ui.previewSelectedAt || 0) < 2000;
     if (st.preview && !selectedRecently) setPreview(st.preview, { force: st.running, autoOpen: false });
     fillPicker(st.html_files || [], st.images || []);
@@ -2794,7 +2834,7 @@ async function runSlashCommand(text) {
       ui.steerThread = null;
       ui.job = null;
       ui.pinnedJob = "";
-      renderJobTabs([]);          // a new session starts with no tabs
+      renderBuilderMeta([]);          // a new session starts with no tabs
       clearFollowUp();
       clearOrch();
       resetWorker("");

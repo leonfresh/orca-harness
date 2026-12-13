@@ -39,8 +39,8 @@
 </header>
 
 <nav class="pane-tabs" id="paneTabs" role="tablist" aria-label="Workspace panes">
-  <button type="button" role="tab" id="paneTabDirector" aria-controls="paneDirector" aria-selected="true" data-pane="orch">Director</button>
-  <button type="button" role="tab" id="paneTabBuilder" aria-controls="paneBuilder" aria-selected="false" tabindex="-1" data-pane="worker">Builder</button>
+  <button type="button" role="tab" id="paneTabDirector" aria-controls="paneDirector" aria-selected="true" data-pane="orch">Orchestrator</button>
+  <button type="button" role="tab" id="paneTabBuilder" aria-controls="paneBuilder" aria-selected="false" tabindex="-1" data-pane="worker">Worker</button>
 </nav>
 
 <section class="flowbar" id="flowbar" data-flow="idle" aria-label="Orchestration flow">
@@ -59,7 +59,7 @@
       <span class="fl-tag fl-back">← reply</span>
     </div>
     <div class="flow-node" id="flowDirector" data-role="director">
-      <span class="fn-dot"></span><span class="fn-name">director</span><span class="fn-sub" id="flowDirModel">astra</span>
+      <span class="fn-dot"></span><span class="fn-name">orchestrator</span><span class="fn-sub" id="flowDirModel">astra</span>
     </div>
     <div class="flow-link" data-pair="director-builder" aria-hidden="true">
       <span class="fl-lane out"><i></i><i></i><i></i><i></i></span>
@@ -68,17 +68,17 @@
       <span class="fl-tag fl-back">← report</span>
     </div>
     <div class="flow-node" id="flowBuilder" data-role="builder">
-      <span class="fn-dot"></span><span class="fn-name">builder</span><span class="fn-sub">qwen4</span>
+      <span class="fn-dot"></span><span class="fn-name">worker</span><span class="fn-sub">qwen4</span>
     </div>
   </div>
 </section>
 
 <main class="cols">
-  <section class="col orch" id="paneDirector" role="tabpanel" aria-labelledby="paneTabDirector" aria-label="Director">
+  <section class="col orch" id="paneDirector" role="tabpanel" aria-labelledby="paneTabDirector" aria-label="Orchestrator">
     <div class="colhead">
       <div class="who">
         <span class="dot blue"></span>
-        <h2>Director</h2>
+        <h2>Orchestrator</h2>
         <span class="sub" id="directorSub">plans · delegates · never edits</span>
         <button type="button" id="resumeBtn" class="ghost small" title="Continue that session with a follow-up" hidden>resume</button>
       </div>
@@ -120,11 +120,11 @@
     </form>
   </section>
 
-  <section class="col worker" id="paneBuilder" role="tabpanel" aria-labelledby="paneTabBuilder" aria-label="Builder" hidden>
+  <section class="col worker" id="paneBuilder" role="tabpanel" aria-labelledby="paneTabBuilder" aria-label="Worker" hidden>
     <div class="colhead">
       <div class="who">
         <span class="dot pink" id="workerDot"></span>
-        <h2>Builder</h2>
+        <h2>Worker</h2>
         <span class="sub">qwen4 · local 3090 · live transcript</span>
       </div>
       <div class="mini-actions">
@@ -135,7 +135,12 @@
       </div>
     </div>
 
-    <div class="jobtabs" id="jobTabs" hidden role="tablist" aria-label="Builder jobs"></div>
+    <div class="bmeta" id="builderMeta">
+      <span class="bmeta-item" id="bElapsed" title="How long this builder step has been going">idle</span>
+      <span class="bmeta-item" id="bLast" title="The last line the builder produced">no output yet</span>
+      <span class="bmeta-stall" id="bStall" hidden>stalled</span>
+      <button id="bRetry" class="ghost small" hidden title="Put the same step back on the queue and reopen the tab if it died">retry</button>
+    </div>
 
     <div class="worker-wrap">
       <div class="workerlog rich" id="workerLog"><span class="muted">waiting for .orchestrator/builder.log…</span></div>

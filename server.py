@@ -1422,6 +1422,29 @@ class App:
         except OSError as exc:
             return {"ok": False, "error": str(exc)}
 
+    def retry_builder(self) -> dict:
+        """Re-queue the last builder step after a stall. Reads the flat pointer the
+        launcher writes and runs the SAME launcher again, so the step is queued behind
+        whatever is running and a dead tab is reopened by the launcher itself.
+        Process-level only: no code is edited, nothing else is touched."""
+        try:
+            with open(self._orch_path("builder-last-task.json"), "r", encoding="utf-8") as fh:
+                last = json.load(fh)
+        except (OSError, ValueError):
+            return {"ok": False, "error": "no builder step recorded yet"}
+        task = str(last.get("task") or "")
+        if not task or not os.path.isfile(task):
+            return {"ok": False, "error": "the last task file is gone"}
+        if not os.path.isfile(BUILDER_RUNNER):
+            return {"ok": False, "error": "builder-run.cmd not found"}
+        try:
+            subprocess.Popen(["cmd", "/c", BUILDER_RUNNER, task], cwd=self.workspace,
+                             creationflags=0x08000000 if os.name == "nt" else 0,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True, "task": os.path.basename(task)}
+
     # -- the director's eyes, as a gate ------------------------------------
     def _run_shots(self, started: float) -> list[str]:
         root = self._orch_path()
@@ -3380,6 +3403,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/builder/watch":
             return self._json(200, APP.watch_builder(str(self._read_json().get("job") or "")
                                                      or None))
+        if path == "/api/builder/retry":
+            return self._json(200, APP.retry_builder())
         if path == "/api/mimo/settings":
             if not self._local_guard():
                 return self._json(403, {"error": "local origin required"})

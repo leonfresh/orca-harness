@@ -1619,31 +1619,28 @@ body[data-skin="cyberpunk"] .workerlog::-webkit-scrollbar-thumb { background: #2
 
 
 
-/* ---------------------------------------------------------------- job tabs
-   One tab per builder job in the builder column (Leon 2026-12-14). Uses the skin's
-   own variables so terminal/cyberpunk keep their colours. */
-.jobtabs {
-  display: flex; gap: 6px; align-items: center; overflow-x: auto; overflow-y: hidden;
-  padding: 6px 10px 8px; border-bottom: 1px solid var(--line);
-  scrollbar-width: thin; flex: 0 0 auto;
+/* ------------------------------------------------------------ builder readout
+   One builder tab, one queue (Leon 2026-12-14): no strip of job tabs, just the step's
+   own line - elapsed, last output, and a stalled warning with a retry. */
+.bmeta {
+  display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+  padding: 7px 12px 8px; border-bottom: 1px solid var(--line);
+  font-size: 11px; color: var(--muted); flex: 0 0 auto;
 }
-.jobtab {
-  flex: 0 0 auto; max-width: 260px; overflow: hidden; text-overflow: ellipsis;
-  white-space: nowrap; font: inherit; font-size: 11px; line-height: 1;
-  padding: 7px 10px; border-radius: 999px; cursor: pointer;
-  color: var(--muted); background: var(--panel-2);
-  border: 1px solid var(--line); opacity: .85;
+.bmeta-item { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.bmeta-item + .bmeta-item::before {
+  content: "\00b7"; margin-right: 10px; opacity: .55;
 }
-.jobtab:hover { color: var(--text); border-color: var(--line-strong); opacity: 1; }
-.jobtab.on { color: var(--text); border-color: var(--pink); opacity: 1; }
-.jobtab.live { color: var(--text); }
-.jobtab.running, .jobtab.starting, .jobtab.stopping { border-color: var(--blue); }
-.jobtab.queued { border-style: dashed; cursor: default; }
-.jobtab.error { border-color: #ff6b6b; color: #ffb3b3; }
-.jobtab.done { opacity: .7; }
-body[data-skin="terminal"] .jobtab { border-radius: 0; }
+.bmeta-stall {
+  color: #ffcf8b; border: 1px solid rgba(255, 176, 79, .45);
+  background: rgba(255, 176, 79, .10); border-radius: 999px;
+  padding: 3px 9px; line-height: 1; white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.bmeta button.ghost.small { padding: 4px 9px; line-height: 1; }
+body[data-skin="terminal"] .bmeta-stall { border-radius: 0; }
 
-/* Both columns on a desktop screen: the Builder pane carries its own job tabs, so it
+/* Both columns on a desktop screen: the builder column carries its own readout, so it
    must be visible beside the Director (the pane-tabs buttons only exist under 900px). */
 @media (min-width: 901px) {
   #paneBuilder[hidden] { display: flex !important; }
