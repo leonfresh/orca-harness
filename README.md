@@ -6,6 +6,10 @@ Now Astra 6.3 is the **Orchestrator**. It sets the goal and decides whether the 
 
 You can try this on a consumer GPU if the model and context fit in VRAM. Local inference still costs power, and savings depend on how much work you delegate.
 
+![Illustrative Astra 6.3 costs drop from $10 to $4 if Qwen handles six of ten equal-cost steps locally. GPU costs excluded.](docs/images/astra-spend.png)
+
+The biggest variable is how much context goes back to Astra. Sending a short report and a few screenshots can save more than forwarding the entire test log. The chart uses hypothetical costs. We didn't measure spending during the VIGIL 07 session.
+
 ## Orca in action
 
 ![Orca Harness showing the Orchestrator reviewing VIGIL 07 on the left and the Worker's expanded test output on the right](docs/images/orca-columns.png)
