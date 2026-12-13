@@ -1379,11 +1379,14 @@ class App:
             log(f"orch files write failed: {exc}")
 
     def _job_paths(self, job: Job | None) -> tuple[str, str]:
-        """(builder.log, builder-report.md) for a job: its own folder, falling back to the
-        flat pair for runs made before jobs had folders."""
+        """(builder.log, builder-report.md) for a job: its own folder. The flat pair is only
+        for runs made before jobs had folders - a NEW job with no log yet must show "waiting",
+        not the last run's transcript (Leon, 2026-12-14: the builder column was stale)."""
         base = (job.orch_dir if job and job.orch_dir else self._orch_path())
         log = os.path.join(base, "builder.log")
         report = os.path.join(base, "builder-report.md")
+        if job is not None and job.orch_dir:
+            return log, report
         if not os.path.exists(log) and not os.path.exists(report):
             flat_log = self._orch_path("builder.log")
             flat_report = self._orch_path("builder-report.md")
@@ -1395,9 +1398,7 @@ class App:
         """A marker the builder writes for one step (builder-result.json, builder-active.json):
         this job's own folder when it has one, else the flat legacy path."""
         if job is not None and job.orch_dir:
-            own = os.path.join(job.orch_dir, name)
-            if os.path.exists(own):
-                return own
+            return os.path.join(job.orch_dir, name)
         return self._orch_path(name)
 
     def watch_builder(self, job_id: str | None = None) -> dict:
@@ -3100,8 +3101,9 @@ class App:
         if not self.worker_hidden and os.path.exists(worker_path):
             try:
                 # An older log is the previous turn's (possibly another project's) -
-                # except on a resume, where it is this session's own transcript.
-                if continuing or not started or os.stat(worker_path).st_mtime >= started - 2:
+                # except on a resume, where it is this session's own transcript. With no job
+                # at all there is nothing to show: an hours-old flat log is not "live".
+                if continuing or (started and os.stat(worker_path).st_mtime >= started - 2):
                     with open(worker_path, "rb") as fh:
                         size = os.fstat(fh.fileno()).st_size
                         fh.seek(max(0, size - TAIL_INITIAL))
