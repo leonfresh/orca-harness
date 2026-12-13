@@ -3229,6 +3229,47 @@ els.previewToggle.addEventListener("click", () => {
 // The composer and builder buttons. These listeners had gone missing from this file
 // along with the top-bar ones (Leon 2026-12-14: "maybe other stuff too") - restored.
 els.previewClose.addEventListener("click", () => closeDrawer(true));
+els.previewReload.addEventListener("click", () => refreshPreview());
+els.previewExternal.addEventListener("click", () => {
+  if (!ui.preview) return;
+  const p = ui.preview;
+  window.open(p.url.startsWith("/") ? p.url : "about:blank", "_blank", "noopener");
+});
+els.followupClear.addEventListener("click", clearFollowUp);
+els.historyClose.addEventListener("click", closeHistoryPanel);
+els.historyLive.addEventListener("click", backToLive);
+els.codexClose.addEventListener("click", closeCodex);
+els.cxRefreshStatus.addEventListener("click", loadCxStatus);
+els.cxRefreshSessions.addEventListener("click", loadCxSessions);
+els.cxRefreshSkills.addEventListener("click", loadCxSkills);
+els.cxRefreshTools.addEventListener("click", loadCxTools);
+els.cxRefreshModels.addEventListener("click", loadCxModels);
+els.cxSkillSave.addEventListener("click", saveCxSkill);
+els.cxCompact.addEventListener("click", async () => {
+  try {
+    const res = await fetch("/api/native/compact", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "compact failed");
+    addLine("raw", "compaction started");
+  } catch (err) { addLine("error", String(err)); }
+});
+els.cxReloadMcp.addEventListener("click", async () => {
+  try {
+    const res = await fetch("/api/native/mcp/reload", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "reload failed");
+    addLine("raw", "MCP servers reloaded");
+    loadCxTools();
+  } catch (err) { addLine("error", String(err)); }
+});
 els.attachBtn.addEventListener("click", () => els.fileInput.click());
 els.fileInput.addEventListener("change", () => {
   const files = [...(els.fileInput.files || [])];

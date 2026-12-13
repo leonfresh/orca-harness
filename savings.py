@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Savings settings for Orca Agent.
+"""Savings settings for Orca Harness.
 
 Each flag is a strict boolean persisted in state.json under "savings".
 Missing flags default to False (Low = unchanged workflow).

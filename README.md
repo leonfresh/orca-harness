@@ -1,4 +1,6 @@
-# Orca Agent
+# Orca Harness
+
+*Premium intelligence. Local execution.*
 
 A two-column web harness for the Astra director + qwen4 builder workflow, built on
 Codex's **own** app-server protocol instead of screen-scraping a terminal.
@@ -28,12 +30,12 @@ The brand layer is built with the official pinned Tailwind standalone CLI v4.1.1
 .\.orchestrator\tailwindcss-windows-x64.exe -i brand.css -o static\brand.min.css --minify
 ```
 
-Run that command from `C:\Users\leonf\NextJs\orch-lab`. The input scans only `static/index.html`; Tailwind preflight is not imported, so the existing stylesheet remains authoritative.
+Run that command from `C:\Users\leonf\NextJs\orca-harness`. The input scans only `static/index.html`; Tailwind preflight is not imported, so the existing stylesheet remains authoritative.
 
 ## Start it
 
 ```
-cd C:\Users\leonf\NextJs\orch-lab
+cd C:\Users\leonf\NextJs\orca-harness
 start.cmd
 ```
 
@@ -49,11 +51,11 @@ The harness owns the builder launch so the real Codex TUI is the process doing t
 work (`builder_run.py`, called through `builder-run.cmd`):
 
 - The director's developer instructions are rewritten **in memory** to call
-  `orch-lab/builder-run.cmd` instead of `qwen-exec.cmd`, and to expect the async
+  `orca-harness/builder-run.cmd` instead of `qwen-exec.cmd`, and to expect the async
   return. The profile on disk is untouched; if the launcher file is missing the
   swap is skipped.
 - **One tab for everything.** A small dispatcher runs in a single Windows Terminal
-  tab (title `qwen-hyper · orch-lab`) and reuses it for every step and every job.
+  tab (title `qwen-hyper · orca-harness`) and reuses it for every step and every job.
   It is started lazily on the first builder step and stays until you close it.
 - **The step is asynchronous.** The director's command returns at once with
   `[builder started]` — Codex kills a shell command after ~10 minutes, and holding

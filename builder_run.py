@@ -20,7 +20,7 @@ Three consequences of that, all fixed here:
   in the shape the column already understands (exec / codex / result blocks).
 
 Usage, from the workspace root (the director calls this instead of qwen-exec):
-    C:\\Users\\leonf\\NextJs\\orch-lab\\builder-run.cmd .orchestrator\\task-N.md
+    C:\\Users\\leonf\\NextJs\\orca-harness\\builder-run.cmd .orchestrator\\task-N.md
 """
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ DEFAULT_CODEX_HOME = r"C:\Users\leonf\ai-os\dashboard\data\codex\raw-local"
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 RUN_CAP = 60 * 50            # a run that goes this long is lost
 POLL = 0.5
-TAB_TITLE = "qwen-hyper \u00b7 orch-lab"
+TAB_TITLE = "qwen-hyper \u00b7 orca-harness"
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 
 STATUS = re.compile(r"unsupported call|Invalid base64|Process exited with code [1-9]|"
@@ -137,7 +137,7 @@ def ensure_builder_profile(choice: dict) -> None:
         base += "/v1"
     model = str(choice.get("model") or "qwen4").replace('"', "")
     lines = [
-        "# Written by orch-lab builder_run.py from Settings > Local builder model.",
+        "# Written by orca-harness builder_run.py from Settings > Local builder model.",
         'model = "%s"' % model,
         'model_provider = "orchbuilder"',
     ]

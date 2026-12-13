@@ -1,5 +1,5 @@
-﻿#!/usr/bin/env python3
-"""Orca Agent - a two-column web harness for the Codex director + local builder.
+#!/usr/bin/env python3
+"""Orca Harness - a two-column web harness for the Codex director + local builder.
 
 Left column : GPT-6.3-Astra orchestrator (codex -p hyper-gpt exec --json)
 Right column: the qwen4 builder's live transcript (.orchestrator/builder.log)
@@ -238,7 +238,7 @@ class CodexAppServer:
         threading.Thread(target=self._read_loop, args=(self.proc,), daemon=True).start()
         threading.Thread(target=self._stderr_loop, args=(self.proc,), daemon=True).start()
         self.request("initialize", {
-            "clientInfo": {"name": "orch-lab", "title": "Orca Agent", "version": "0.1.0"},
+            "clientInfo": {"name": "orca-harness", "title": "Orca Harness", "version": "0.1.0"},
             "capabilities": None,
         }, timeout=30)
         self.ready = True
@@ -260,7 +260,7 @@ class CodexAppServer:
                     log(f"app-server request ignored: {obj.get('method')}")
                     self._write({"jsonrpc": "2.0", "id": obj["id"],
                                  "error": {"code": -32601,
-                                           "message": "Orca Agent does not handle server requests"}})
+                                           "message": "Orca Harness does not handle server requests"}})
                     continue
                 if "id" in obj:
                     q = self.pending.pop(obj["id"], None)
@@ -590,7 +590,7 @@ def vision_choice_save(choice: dict | None) -> dict:
     return vision_choice()
 
 def savings_choice() -> dict:
-    """Savings toggles for Orca Agent (Settings > Savings)."""
+    """Savings toggles for Orca Harness (Settings > Savings)."""
     st = state_load()
     return load_savings(st)
 
@@ -2600,7 +2600,7 @@ class App:
             gen = prompt = running = None
             try:
                 req = urllib.request.Request(self.metrics_url,
-                                             headers={"User-Agent": "orch-lab"})
+                                             headers={"User-Agent": "orca-harness"})
                 with urllib.request.urlopen(req, timeout=2.5) as resp:
                     body = resp.read().decode("utf-8", "replace")
                 ok = True
@@ -3595,7 +3595,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> int:
     global APP
-    ap = argparse.ArgumentParser(description="Orca Agent web harness")
+    ap = argparse.ArgumentParser(description="Orca Harness web harness")
     ap.add_argument("--dir", default=None, help="initial workspace (default: ~/NextJs)")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--profile", default=DEFAULT_PROFILE)
@@ -3624,7 +3624,7 @@ def main() -> int:
     APP.start()
 
     server = ThreadingHTTPServer((args.host, args.port), Handler)
-    log(f"Orca Agent on http://{args.host}:{args.port}")
+    log(f"Orca Harness on http://{args.host}:{args.port}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

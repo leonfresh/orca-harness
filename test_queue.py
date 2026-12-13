@@ -1,6 +1,6 @@
-"""Offline check of the Orca Agent job queue: no model, no server, no GPU.
+"""Offline check of the Orca Harness job queue: no model, no server, no GPU.
 
-Run: python orch-lab/test_queue.py
+Run: python orca-harness/test_queue.py
 """
 import os
 import sys
