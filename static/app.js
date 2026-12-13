@@ -532,8 +532,8 @@ function setFlow(state) {
   if (els.flowState) els.flowState.textContent = FLOW_LABEL[s];
   const on = new Set(FLOW_NODES[s]);
   if (els.flowYou) els.flowYou.classList.toggle("on", on.has("you"));
-  if (els.flowDirector) els.flowDirector.classList.toggle("on", on.has("director"));
-  if (els.flowBuilder) els.flowBuilder.classList.toggle("on", on.has("builder"));
+  if (els.flowDirector) els.flowDirector.classList.toggle("on", on.has("orchestrator"));
+  if (els.flowBuilder) els.flowBuilder.classList.toggle("on", on.has("worker"));
 }
 
 function setStatus(status) {

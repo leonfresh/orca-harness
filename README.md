@@ -6,6 +6,29 @@ Now Astra 6.3 is the **Orchestrator**. It sets the goal and decides whether the 
 
 You can try this on a consumer GPU if the model and context fit in VRAM. Local inference still costs power, and savings depend on how much work you delegate.
 
+## Orca in action
+
+![Orca Harness showing the Orchestrator reviewing VIGIL 07 on the left and the Worker's expanded test output on the right](docs/images/orca-columns.png)
+
+*These screenshots replay excerpts from the VIGIL 07 session in the current UI. Local paths are shortened and role names updated.*
+
+<table>
+<tr>
+<td width="48%" valign="top">
+
+### Reviewing a visual change
+
+The first version passed its checks, but one exhaust trail ran behind the controls. The Orchestrator spotted it in a screenshot and asked the Worker to shorten both trails.
+
+The Worker ran the check again locally. I could expand the command on the right to see the particle counts, then open **Preview** and switch between the three frames to see where the trails ended.
+
+That’s the part I want to pay Astra for. It can review the result while Qwen handles the edits and reruns on my GPU.
+
+</td>
+<td><img src="docs/images/orca-preview.png" alt="Orca Preview drawer with three VIGIL 07 thumbnails and the selected frame" width="430"></td>
+</tr>
+</table>
+
 ## VIGIL 07 in one session
 
 The early hull was a rounded white blockout. The reviewed result is an angular blue and white patrol craft with a light bar and glowing twin exhaust trails that clear the controls.

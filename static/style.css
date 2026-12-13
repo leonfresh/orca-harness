@@ -321,7 +321,7 @@ button.small { padding: 4px 8px; font-size: 11px; }
   align-self: flex-start;
 }
 .msg.director::before {
-  content: "DIRECTOR";
+  content: "ORCHESTRATOR";
   display: block;
   font-size: 12px;
   letter-spacing: 0.16em;
@@ -1010,7 +1010,7 @@ body[data-skin="cyberpunk"] {
 /* the builder's result, fed to the director as a user turn: never Leon's own message */
 .msg.builderstep { border-color: rgba(79, 220, 255, 0.28); border-left: 2px solid var(--blue); background: rgba(79, 220, 255, 0.045); font-size: 12px; }
 .msg.builderstep > summary { cursor: pointer; list-style: none; font-size: 9px; letter-spacing: 0.16em; color: var(--blue); }
-.msg.builderstep > summary::before { content: "BUILDER STEP · "; }
+.msg.builderstep > summary::before { content: "WORKER STEP · "; }
 .msg.builderstep > summary::-webkit-details-marker { display: none; }
 .msg.builderstep .md { margin-top: 8px; }
 
