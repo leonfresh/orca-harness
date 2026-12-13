@@ -1592,43 +1592,72 @@ class App:
                 log(f"builder result poll error: {exc}")
             time.sleep(1.0)
 
+    def _thread_of(self, job_id: str) -> str:
+        """The director thread a job belongs to, from memory or from the run record."""
+        job = self.known.get(job_id)
+        if job is not None and job.thread_id:
+            return job.thread_id
+        for row in self.recent:
+            if str(row.get("id") or "") == job_id:
+                return str(row.get("thread_id") or "")
+        return ""
+
+    def _pending_result(self):
+        """(thread, path, result, finished) for a finished builder step nobody has delivered,
+        or None. The step can belong to a job the harness has already moved past - Leon can
+        send a new brief while the builder is still working - so the current job is tried
+        first and then the recent ones, each with its own delivered marker. Without this a
+        finished step that SAYS PASS was never handed back to the director (2026-12-14)."""
+        order: list = []
+        current = self.job or self.last_job
+        if current is not None:
+            order.append((current.id,
+                          [os.path.join(current.orch_dir, "builder-result.json")]
+                          if current.orch_dir else [self._orch_path("builder-result.json")]))
+        for row in sorted(self.recent, key=lambda r: r.get("started") or 0, reverse=True)[:12]:
+            jid = str(row.get("id") or "")
+            if jid and (current is None or jid != current.id):
+                order.append((jid, [os.path.join(self._orch_path("jobs", jid), "builder-result.json"),
+                                    self._orch_path("builder-result.json")]))
+        for jid, paths in order:
+            for path in paths:
+                try:
+                    if time.time() - os.path.getmtime(path) > 1800:
+                        continue            # a stale result is history, not a turn to deliver
+                    with open(path, "r", encoding="utf-8") as fh:
+                        result = json.load(fh)
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(result, dict):
+                    continue
+                finished = float(result.get("finished") or 0)
+                if not finished:
+                    continue
+                marker = os.path.join(os.path.dirname(path), "builder-result.delivered")
+                try:
+                    with open(marker, "r", encoding="utf-8") as fh:
+                        if float(fh.read().strip() or 0) >= finished:
+                            continue
+                except (OSError, ValueError):
+                    pass
+                return (self._thread_of(jid), path, result, finished)
+        return None
+
     def _poll_builder_result(self) -> None:
         """The builder launcher returns at once; when the step finishes its watcher writes
         builder-result.json. Deliver that as the director's next turn."""
-        path = self._job_file(self.job or self.last_job, "builder-result.json")
-        try:
-            os.stat(path)
-        except OSError:
+        found = self._pending_result()
+        if not found:
             return
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                result = json.load(fh)
-        except (OSError, ValueError):
-            return
-        if not isinstance(result, dict):
-            return
-        finished = float(result.get("finished") or 0)
-        if not finished:
-            return
-        # The delivered marker sits beside whichever result it belongs to.
+        thread, path, result, finished = found
         marker = os.path.join(os.path.dirname(path), "builder-result.delivered")
-        try:
-            with open(marker, "r", encoding="utf-8") as fh:
-                delivered = float(fh.read().strip() or 0)
-        except (OSError, ValueError):
-            delivered = 0.0
-        if finished <= delivered:
-            return
         # The dispatcher removes builder-active.json a moment after the result lands;
         # wait for that so the director cannot start a second step in the gap.
-        if os.path.exists(self._job_file(self.job or self.last_job, "builder-active.json")) or \
-                os.path.exists(self._orch_path("builder-active.json")):
+        if os.path.exists(self._orch_path("builder-active.json")):
             return
         with self.lock:
             live = bool(self.job and self.job.status in ("starting", "running", "stopping"))
-            thread = (self.job.thread_id if self.job else None) or \
-                (self.last_job.thread_id if self.last_job else None) or \
-                read_text_file(self._orch_path("orch-thread.txt"))
+            thread = thread or read_text_file(self._orch_path("orch-thread.txt"))
         if live or not thread:
             return
         shots = [str(p) for p in (result.get("shots") or [])]
