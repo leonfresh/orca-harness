@@ -180,10 +180,54 @@ function syncSavingsSwitches() {
   saveSavings();
 }
 
+const savingsHelp = {
+  freshTrace: "When the Worker resumes, Orca checks the new part of its log for repeated calls and errors. Earlier attempts stay on disk. This does not reset the model's context.",
+  compactReports: "Orca trims long Worker reports before the Orchestrator reads them. It prioritizes errors and test evidence. Reports under 4,096 characters pass through unchanged.",
+  selectiveShots: "Orca filters duplicate screenshots and limits extra images on routine steps. Required visual reviews keep the full set, so those steps may cost the same.",
+  taskTemplates: "For repeated checks, the Orchestrator can refer to an existing template instead of rewriting the steps. This helps only when a suitable template exists.",
+  localPlanning: "Asks the Worker to investigate files and plan the edits. The Orchestrator still makes design decisions and reviews the result. Useful when exploration takes many calls.",
+  repoMap: "Adds up to 200 workspace paths to the Orchestrator's instructions. This can avoid directory searches, but adds input tokens when the file is already known.",
+  localRepair: "Asks the Worker to make one targeted fix and retest before reporting a failed check. This can avoid a round trip to the Orchestrator at the cost of more local work.",
+};
+
+function addSavingsHelp(cb) {
+  const label = cb.closest("label");
+  const row = document.createElement("div");
+  row.className = "savings-row";
+  const help = document.createElement("div");
+  help.className = "savings-help";
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = "i";
+  button.setAttribute("aria-label", "About " + cb.getAttribute("aria-label"));
+  const tip = document.createElement("span");
+  tip.id = "tip-" + cb.dataset.key;
+  tip.setAttribute("role", "tooltip");
+  tip.textContent = savingsHelp[cb.dataset.key];
+  button.setAttribute("aria-describedby", tip.id);
+  cb.setAttribute("aria-describedby", tip.id);
+  label.before(row);
+  help.append(button, tip);
+  row.append(label, help);
+
+  function show() {
+    document.querySelectorAll(".savings-help:focus-within, .savings-help:hover").forEach(other => {
+      if (other !== help) other.classList.add("dismissed");
+    });
+    help.classList.remove("dismissed");
+    const top = row.closest(".settings-body").getBoundingClientRect().top;
+    help.classList.toggle("below", row.getBoundingClientRect().top - top < tip.offsetHeight);
+  }
+  button.addEventListener("mouseenter", show);
+  button.addEventListener("focus", show);
+  button.addEventListener("click", () => { button.focus(); show(); });
+}
+
 // Wire savings controls
 if (els.savingsSlider) {
   els.savingsSlider.addEventListener("input", syncSavingsSwitches);
   document.querySelectorAll(".savings-cb").forEach(cb => {
+    addSavingsHelp(cb);
     cb.addEventListener("change", () => {
       syncSavingsSlider();
       saveSavings();
@@ -3433,6 +3477,11 @@ els.workspace.addEventListener("keydown", (e) => { if (e.key === "Enter") setWor
 // Global Esc to stop a running job (respects modals and focused inputs with text)
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
+  const help = document.querySelector(".settings-panel.open .savings-help:not(.dismissed):is(:hover, :focus-within)");
+  if (help) {
+    help.classList.add("dismissed");
+    return;
+  }
   // Close any open settings panel first
   const openSettings = document.querySelector(".settings-panel.open");
   if (openSettings) {

@@ -308,20 +308,20 @@ to see the Orchestrator stream.
 
 ## Savings
 
-Settings -> **Savings** controls seven independent features that reduce token waste in the Worker pipeline. The slider sets the first N features in order (0-7); toggle individually for custom combinations. All features default to off (Low = unchanged workflow).
+In **Settings → Savings**, hover over, focus or tap an **i** for examples and trade-offs. Press Escape to dismiss the explanation. Moving the slider enables options from the top down and replaces any custom selection. All seven default to off.
+
+**7/7 counts enabled options.** Shorter reports can reduce Astra input without changing the local output share. A file map can add input on a small task, and a local retry can increase Qwen output. Compare similar tasks and track both input and output before estimating savings.
 
 | Feature | What it does |
 |---------|--------------|
 | Fresh trace | Scopes resumed Worker traces to the current step only, not the full history. |
 | Compact reports | Trims repetitive tool output sent to the Orchestrator, preserving outcomes and evidence. |
 | Selective shots | Deduplicates redundant screenshot evidence while keeping requested visual checks. |
-| Task templates | Supplies reusable concise Worker instructions so short briefs work. |
+| Task templates | Encourages shorter briefs when an existing template covers the check. |
 | Local planning | Instructs the Orchestrator to delegate investigation to the Worker within the same brief. |
-| Repo map | Gives the Worker a bounded workspace file map with refresh/invalidation. |
-| Local repair | Attempts one targeted correction and recheck on failed verification before reporting. |
+| Repo map | Adds up to 200 workspace paths to the Orchestrator's instructions to reduce repeated searches. |
+| Local repair | Asks the Worker to try one targeted correction and recheck before reporting a failed check. |
 
-**Prompt-only features:** Task templates, local planning, and repo map are instruction-level; they shape prompts but do not guarantee token savings. Fresh trace, compact reports, selective shots, and local repair are execution-level and directly affect what is sent or stored.
-
-No feature guarantees savings in every scenario. The slider is a convenience, not a contract.
+Task templates, local planning and local repair guide the models through instructions. Local repair does not automatically restart a failed job.
 
 **Restart required:** If the server is running an older build without the `/api/savings` endpoint, restart it once to enable the API. The UI will show a hint if the endpoint returns 404.

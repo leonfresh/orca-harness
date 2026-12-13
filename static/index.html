@@ -356,7 +356,7 @@
     </section>
     <section class="set-sec" id="setSavingsSec">
       <h4>Savings</h4>
-      <p class="hint text-xs leading-relaxed text-slate-400">Reduce token waste in the Worker pipeline. Low (all off) keeps the current workflow; High turns everything on. The slider sets the first N features in order; toggle individually for custom combinations. Some features are prompt-only and may not guarantee savings.</p>
+      <p class="hint">The slider turns on options from the top down. Adjust any switch to customize. The count shows options enabled. Actual savings depend on the task.</p>
       <div class="savings-slider-row flex items-center gap-3 mt-1">
         <span class="text-[10px] text-slate-500 shrink-0">Low</span>
         <input type="range" id="savingsSlider" min="0" max="7" value="0" step="1"
@@ -399,7 +399,7 @@
           <input type="checkbox" class="savings-cb" data-key="repoMap" aria-label="Repo map">
           <span class="switch-track"><span class="switch-thumb"></span></span>
           <span class="savings-label text-xs text-slate-200">Repo map</span>
-          <span class="savings-desc text-[10px] text-slate-500">Supply bounded workspace file map to Worker</span>
+          <span class="savings-desc text-[10px] text-slate-500">Give the Orchestrator a short file list</span>
         </label>
         <label class="savings-switch flex items-center gap-2.5 cursor-pointer">
           <input type="checkbox" class="savings-cb" data-key="localRepair" aria-label="Local repair">
