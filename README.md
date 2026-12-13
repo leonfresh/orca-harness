@@ -6,9 +6,11 @@ Now Astra 6.3 is the **Orchestrator**. It sets the goal and decides whether the 
 
 You can try this on a consumer GPU if the model and context fit in VRAM. Local inference still costs power, and savings depend on how much work you delegate.
 
-![Illustrative Astra 6.3 costs drop from $10 to $4 if Qwen handles six of ten equal-cost steps locally. GPU costs excluded.](docs/images/astra-spend.png)
+![VIGIL 07 visual effects work. Local Qwen 4 generated 36,801 output tokens (92%) and Astra 6.3 generated 3,180 (8%).](docs/images/vigil-output.png)
 
-The biggest variable is how much context goes back to Astra. Sending a short report and a few screenshots can save more than forwarding the entire test log. The chart uses hypothetical costs. We didn't measure spending during the VIGIL 07 session.
+When we worked on VIGIL 07's visual effects, Qwen generated **36,801 of the 39,981 output tokens** recorded in the two session logs. Astra reviewed the screenshots and picked out what still needed work. Qwen handled the edits and reran the checks.
+
+I counted output tokens from the initial effects request through the last recorded retry, excluding input and cached context. To measure dollar savings, I'd need to run the same task with Astra alone and compare both bills, including local power costs.
 
 ## Orca in action
 
