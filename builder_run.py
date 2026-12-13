@@ -1056,7 +1056,8 @@ def run_request(workdir: str, req: dict) -> None:
     job = str(req.get("job") or "")
     if job:
         set_title("qwen-hyper \u00b7 " + job)
-    write_json(tab_active(workdir), {"pid": os.getpid(), "task": task, "started": time.time()})
+    write_json(tab_active(workdir), {"pid": os.getpid(), "task": task, "job": job,
+                                     "started": time.time()})
     try:
         prompt = read_text(task, 400 * 1024)
         if not prompt:

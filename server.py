@@ -3097,13 +3097,48 @@ class App:
         started = float(getattr(job, "started", 0) or 0) if job else 0.0
         continuing = bool(job and job.kind == "resume")
         worker_path, report_path = self._job_paths(job)
+        # The builder's step belongs to the job that launched it, which is not always the
+        # job on screen (a new brief or a steer can start a job while a step is still
+        # running). Follow the ACTIVE step, or the column sits empty while the tab works.
+        follow_step = False
+        try:
+            with open(self._orch_path("builder-active.json"), "r", encoding="utf-8") as fh:
+                step_job = str((json.load(fh) or {}).get("job") or "")
+        except (OSError, ValueError):
+            step_job = ""
+        if step_job:
+            step_dir = os.path.join(self._orch_path("jobs"), step_job)
+            step_log = os.path.join(step_dir, "builder.log")
+            if os.path.exists(step_log):
+                worker_path, follow_step = step_log, True
+            step_report = os.path.join(step_dir, "builder-report.md")
+            if os.path.exists(step_report):
+                report_path = step_report
+        if not follow_step:
+            # No step is running: keep the LAST step's transcript visible (it is what Leon
+            # just watched) instead of blanking the column the moment it finishes. The flat
+            # pointer is only trusted while it is recent; hours-old text is not "live".
+            try:
+                last_path = self._orch_path("builder-last-task.json")
+                with open(last_path, "r", encoding="utf-8") as fh:
+                    last_job = str((json.load(fh) or {}).get("job") or "")
+                if time.time() - os.path.getmtime(last_path) < 7200:
+                    step_dir = os.path.join(self._orch_path("jobs"), last_job)
+                    step_log = os.path.join(step_dir, "builder.log")
+                    if last_job and os.path.exists(step_log):
+                        worker_path, follow_step = step_log, True
+                    step_report = os.path.join(step_dir, "builder-report.md")
+                    if last_job and os.path.exists(step_report):
+                        report_path = step_report
+            except (OSError, ValueError):
+                pass
         worker_text = ""
         if not self.worker_hidden and os.path.exists(worker_path):
             try:
                 # An older log is the previous turn's (possibly another project's) -
                 # except on a resume, where it is this session's own transcript. With no job
                 # at all there is nothing to show: an hours-old flat log is not "live".
-                if continuing or (started and os.stat(worker_path).st_mtime >= started - 2):
+                if continuing or follow_step or (started and os.stat(worker_path).st_mtime >= started - 2):
                     with open(worker_path, "rb") as fh:
                         size = os.fstat(fh.fileno()).st_size
                         fh.seek(max(0, size - TAIL_INITIAL))

@@ -257,7 +257,7 @@ function fmtClock(seconds) {
 // ------------------------------------------------------------------ activity bar
 function detectActivity() {
   const a = ui.activity;
-  if (!ui.running || !ui.startedAt) { clearActivity(); return; }
+  if (!ui.running || !ui.startedAt || !ui.workerText?.trim()) { clearActivity(); return; }
   if (!a.turnStart) a.turnStart = Date.now();
 
   const lines = (ui.workerText || "").replace(/\r\n?/g, "\n").split("\n");
@@ -635,7 +635,7 @@ function updateMetrics(metrics) {
   ui.metrics = metrics;
   if (metrics.ok) {
     const idle = metrics.idle === true;
-    const prefill = metrics.working === true;
+    const prefill = metrics.working === true && ui.flow === "build";
     els.sbBuilderTps.textContent = prefill ? "working…"
       : idle ? "idle" : metrics.tps == null ? "—" : `${metrics.tps} tok/s`;
     els.sbBuilderTps.title = `vLLM generation rate over the last ~6s from ${metrics.source}` +
@@ -971,7 +971,7 @@ function addBuilderStep(text) {
 // One brief bubble per job, whether it arrives from the send, the SSE start or
 // a state poll: without this a missed job-start event left Leon's message
 // invisible until a refresh, and echoing locally risked a duplicate.
-function echoBrief(job, text, pendingTurnId) {
+function echoBriefInner(job, text, pendingTurnId) {
   const brief = String(text || "");
   if (!job || !job.id) {
     ui.pendingTurnId = pendingTurnId || ui.pendingTurnId;
@@ -1036,6 +1036,14 @@ function echoBrief(job, text, pendingTurnId) {
     }
   }
   return addBriefMessage(brief, job.attachments || [], job.id, candidate || undefined);
+}
+
+/* Any echo may tag a bubble with its job id, which is the identity the heal pass uses.
+   Heal on the spot so the second copy of Leon's message never stays on screen. */
+function echoBrief(job, text, pendingTurnId) {
+  const node = echoBriefInner(job, text, pendingTurnId);
+  try { healOrchLog(); } catch (err) { /* never let the heal break the echo */ }
+  return node;
 }
 
 function nextPendingTurnId() {
@@ -1155,24 +1163,28 @@ async function reconcileRun(jobId) {
       node.innerHTML = mdToHtml(item.text);
       els.orchLog.appendChild(node);
     }
-    // Heal a pane that already carries the same message twice (an older double, or a
-    // restore that raced the live stream): one node per id.
-    const ids = new Set();
-    for (const n of document.querySelectorAll("#orchLog .msg.director[data-id]")) {
-      const id = n.dataset.id;
-      if (!id) continue;
-      if (ids.has(id)) n.remove(); else ids.add(id);
-    }
-    // Heal duplicate user brief messages: one per job id (stable identity).
-    const briefIds = new Set();
-    for (const n of document.querySelectorAll("#orchLog .msg.briefmsg[data-job]")) {
-      const jid = n.dataset.job;
-      if (briefIds.has(jid)) n.remove(); else briefIds.add(jid);
-    }
-    hydrateDirectorImageButtons();
-    scrollOrch();
+    healOrchLog();
   } catch (err) { /* a failed reconcile must never disturb the view */ }
   hydrateDirectorImageButtons();
+}
+
+/* One node per identity (a director message by id, a brief by job). Runs after a
+   reconcile AND straight after a brief is tagged with its job, so a bubble the stream
+   drew for the same turn disappears at once instead of ten seconds later. */
+function healOrchLog() {
+  const ids = new Set();
+  for (const n of document.querySelectorAll("#orchLog .msg.director[data-id]")) {
+    const id = n.dataset.id;
+    if (!id) continue;
+    if (ids.has(id)) n.remove(); else ids.add(id);
+  }
+  const briefIds = new Set();
+  for (const n of document.querySelectorAll("#orchLog .msg.briefmsg[data-job]")) {
+    const jid = n.dataset.job;
+    if (briefIds.has(jid)) n.remove(); else briefIds.add(jid);
+  }
+  hydrateDirectorImageButtons();
+  scrollOrch();
 }
 
 function steerCard(rec, identity) {
@@ -1505,7 +1517,7 @@ function renderWorker() {
   box.classList.add("rich");
   box.innerHTML = "";
   if (!text.trim()) {
-    box.innerHTML = '<span class="muted">waiting for .orchestrator/builder.log…</span>';
+    box.innerHTML = '<span class="muted">Worker output will appear here when a task starts.</span>';
     return;
   }
   for (const node of buildWorkerNodes(text)) box.appendChild(node);
@@ -1574,6 +1586,10 @@ function clockSpan(ms) {
 function paintBuilderMeta() {
   if (!els.bElapsed) return;
   const job = ui.job;
+  // No job on screen: the column may still be showing the last/active builder step, so a
+  // lonely "idle" beside a live transcript reads as a lie. Show the line only with a job.
+  if (els.builderMeta) els.builderMeta.hidden = !job;
+  if (!job) return;
   const running = !!(job && ["starting", "running", "stopping"].indexOf(job.status) !== -1);
   const now = Date.now();
   els.bElapsed.textContent = running && ui.stepStartedAt
@@ -2483,7 +2499,7 @@ function handleEvent(ev) {
     }
     case "orch":
       if (ev.job_id && ui.job && ev.job_id !== ui.job.id) break;
-      if ((ev.item || {}).kind === "message" && (ui.flow === "brief" || ui.flow === "idle")) setFlow("plan");
+      if (!ev.replay && ui.running && (ev.item || {}).kind === "message" && (ui.flow === "brief" || ui.flow === "idle")) setFlow("plan");
       addOrchItem(ev.item || {});
       break;
     case "steer":
@@ -2518,7 +2534,7 @@ function handleEvent(ev) {
     case "limits": updateLimits(ev.limits || null); break;
     case "brief":
       addBriefChild(ev.name, ev.text);
-      setFlow("plan");
+      if (!ev.replay && ui.running) setFlow("plan");
       break;
     case "preview": onPreviewEvent(ev); break;
     case "media": addMedia(ev.media); break;
