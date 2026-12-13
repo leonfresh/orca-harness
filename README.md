@@ -1,5 +1,9 @@
 # Orca Harness
 
+[![Orca Harness trailer featuring VIGIL 07 and 92% local output on an RTX 3090](docs/images/orca-trailer.jpg)](https://github.com/leonfresh/orca-harness/releases/download/trailer-v1/Orca-Harness-1080p.mp4)
+
+**[Download the 49-second trailer in 1080p](https://github.com/leonfresh/orca-harness/releases/download/trailer-v1/Orca-Harness-1080p.mp4)** | [720p](https://github.com/leonfresh/orca-harness/releases/download/trailer-v1/Orca-Harness-GitHub.mp4) | [Captions and release notes](https://github.com/leonfresh/orca-harness/releases/tag/trailer-v1)
+
 I built Orca Harness because I was spending my Astra 6.3 budget on the same loop over and over. Edit a file, run a check, read the log, try again.
 
 Now Astra 6.3 is the **Orchestrator**. It sets the goal and decides whether the result holds up. **Qwen 4** is the **Worker** on my RTX 3090. It edits the files, runs the checks and sends back a short report with screenshots. The longer the debugging loop, the more work I can keep off the paid model.
