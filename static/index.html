@@ -34,7 +34,7 @@
     <button id="codexToggle" class="ghost" title="Native sessions, skills, tools and models" aria-label="Open Codex panel">Codex</button>
     <button id="historyToggle" class="ghost" title="Past jobs and their transcripts" aria-label="Open job history">History</button>
     <button id="previewToggle" class="ghost" title="Show or hide the preview pane" aria-label="Toggle preview pane" aria-pressed="false">Preview</button>
-    <button id="settingsToggle" class="ghost" title="Director model, appearance and local builder" aria-label="Open settings">Settings</button>
+    <button id="settingsToggle" class="ghost" title="Orchestrator model, appearance and local Worker" aria-label="Open settings">Settings</button>
   </div>
 </header>
 
@@ -92,7 +92,7 @@
     <div class="log" id="orchLog">
       <div class="empty mx-auto max-w-[520px] px-5 py-5" id="orchEmpty">
         <p class="big text-xl font-semibold leading-tight text-slate-100">What should we build?</p>
-        <p class="text-sm leading-relaxed text-slate-400">The Director plans and reviews. Your local Builder writes and tests the code.</p>
+        <p class="text-sm leading-relaxed text-slate-400">The Orchestrator plans and reviews. Your local Worker writes and tests the code.</p>
         <p class="hint">Attach or paste images in the composer. <kbd>Enter</kbd> sends; <kbd>Shift</kbd>+<kbd>Enter</kbd> adds a newline; <kbd>/</kbd> shows commands.</p>
       </div>
     </div>
@@ -128,16 +128,16 @@
         <span class="sub">qwen4 · local 3090 · live transcript</span>
       </div>
       <div class="mini-actions">
-        <button id="watchBuilder" class="ghost small" title="Open a live Windows Terminal tab on the builder">terminal</button>
-        <button id="stopBuilder" class="ghost small" title="Kill the local builder and stop the director turn">stop</button>
+        <button id="watchBuilder" class="ghost small" title="Open a live Windows Terminal tab on the Worker">terminal</button>
+        <button id="stopBuilder" class="ghost small" title="Kill the local Worker and stop the Orchestrator turn">stop</button>
         <button id="followBtn" class="ghost small" title="Scroll to the newest line">follow</button>
         <button id="clearWorker" class="ghost small" title="Clear this view only">clear</button>
       </div>
     </div>
 
     <div class="bmeta" id="builderMeta">
-      <span class="bmeta-item" id="bElapsed" title="How long this builder step has been going">idle</span>
-      <span class="bmeta-item" id="bLast" title="The last line the builder produced">no output yet</span>
+      <span class="bmeta-item" id="bElapsed" title="How long this Worker step has been going">idle</span>
+      <span class="bmeta-item" id="bLast" title="The last line the Worker produced">no output yet</span>
       <span class="bmeta-stall" id="bStall" hidden>stalled</span>
       <button id="bRetry" class="ghost small" hidden title="Put the same step back on the queue and reopen the tab if it died">retry</button>
     </div>
@@ -154,7 +154,7 @@
       </div>
       <div class="report" id="reportBox" hidden>
         <div class="report-head">
-          <span>builder report → director</span>
+          <span>Worker report → Orchestrator</span>
           <button id="reportClose" class="ghost small">hide</button>
         </div>
         <div id="reportText" class="report-text md"></div>
@@ -201,7 +201,7 @@
     <img id="previewImg" class="preview-img" alt="" title="click to zoom" hidden>
     <div class="frame-empty" id="frameEmpty">
       <p>Nothing previewed yet.</p>
-      <p class="hint">When the builder writes an HTML page, it appears here and
+      <p class="hint">When the Worker writes an HTML page, it appears here and
       refreshes each time the file changes.</p>
     </div>
   </div>
@@ -286,7 +286,7 @@
       <span class="dot pink"></span>
       <div>
         <h3>Settings</h3>
-        <p>director model · skin · flow · local builder</p>
+        <p>Orchestrator model · skin · flow · local Worker</p>
       </div>
     </div>
     <div class="drawer-actions">
@@ -296,9 +296,9 @@
   <div class="settings-body">
     <section class="set-sec">
       <h4>Orchestrator agent</h4>
-      <p class="hint">Which Codex model runs the director. Astra is the default; a change applies from the next turn.</p>
+      <p class="hint">Which Codex model runs the Orchestrator. Astra is the default; a change applies from the next turn.</p>
       <div class="set-row">
-        <select id="setModel" title="Director model"></select>
+        <select id="setModel" title="Orchestrator model"></select>
         <button id="setModelApply" class="primary small" type="button">use</button>
       </div>
       <input id="setModelCustom" placeholder="or type a model id, e.g. gpt-6.3-astra" spellcheck="false" autocomplete="off">
@@ -314,7 +314,7 @@
     </section>
     <section class="set-sec">
       <h4>Flow strip</h4>
-      <p class="hint">The route under the top bar (you → director → builder). Its packets move only when something happens, then stop; off hides the strip completely.</p>
+      <p class="hint">The route under the top bar (you → Orchestrator → Worker). Its packets move only when something happens, then stop; off hides the strip completely.</p>
       <label class="savings-switch flex items-center gap-2.5 cursor-pointer">
         <input type="checkbox" id="setFlow" checked aria-label="Show flow strip">
         <span class="switch-track"><span class="switch-thumb"></span></span>
@@ -323,18 +323,18 @@
       </label>
     </section>
     <section class="set-sec">
-      <h4>Builder terminal</h4>
-      <p class="hint">Run each builder step in its own Windows Terminal tab (<code>qwen-hyper · job</code>) — the real process, so you can watch it work. Off runs it hidden; the Builder column still shows the transcript either way.</p>
+      <h4>Worker terminal</h4>
+      <p class="hint">Run each Worker step in its own Windows Terminal tab (<code>qwen-hyper · job</code>) — the real process, so you can watch it work. Off runs it hidden; the Worker column still shows the transcript either way.</p>
       <label class="savings-switch flex items-center gap-2.5 cursor-pointer">
-        <input type="checkbox" id="setBuilderTerminal" checked aria-label="Builder terminal">
+        <input type="checkbox" id="setBuilderTerminal" checked aria-label="Worker terminal">
         <span class="switch-track"><span class="switch-thumb"></span></span>
-        <span class="savings-label text-xs text-slate-200">Builder terminal</span>
-        <span class="savings-desc text-[10px] text-slate-500">Run builder in its own terminal tab</span>
+        <span class="savings-label text-xs text-slate-200">Worker terminal</span>
+        <span class="savings-desc text-[10px] text-slate-500">Run Worker in its own terminal tab</span>
       </label>
     </section>
     <section class="set-sec">
-      <h4>Local builder model</h4>
-      <p class="hint">Detect finds model servers running on this PC — their ports and processes, not a fixed list — and can also sweep the tailnet and LAN. Pick a model and the builder uses it from the next task. The server must speak the OpenAI Responses API (vLLM, Ollama 0.13.3+); the builder stays on Codex CLI.</p>
+      <h4>Local Worker model</h4>
+      <p class="hint">Detect finds model servers running on this PC — their ports and processes, not a fixed list — and can also sweep the tailnet and LAN. Pick a model and the Worker uses it from the next task. The server must speak the OpenAI Responses API (vLLM, Ollama 0.13.3+); the Worker stays on Codex CLI.</p>
       <div class="set-row">
         <input id="setLocalUrl" placeholder="or type a server url, e.g. http://127.0.0.1:11434" spellcheck="false" autocomplete="off">
         <button id="setLocalProbe" class="primary small" type="button">detect</button>
@@ -350,13 +350,13 @@
     </section>
     <section class="set-sec">
       <h4>Vision model <span class="hint">(optional — the eyes for shots)</span></h4>
-      <p class="hint">A text-only builder cannot judge a screenshot, and a local director cannot open one. Pick a vision model and every new screenshot is described to the director before it decides; the eyes gate counts that as a look. Vision models never appear in the builder list.</p>
+      <p class="hint">A text-only Worker cannot judge a screenshot, and a local Orchestrator cannot open one. Pick a vision model and every new screenshot is described to the Orchestrator before it decides; the eyes gate counts that as a look. Vision models never appear in the Worker list.</p>
       <p class="hint" id="setVisionSaved"></p>
       <div class="local-list" id="setVisionList"><p class="hint">click detect above to find one</p></div>
     </section>
     <section class="set-sec" id="setSavingsSec">
       <h4>Savings</h4>
-      <p class="hint text-xs leading-relaxed text-slate-400">Reduce token waste in the builder pipeline. Low (all off) keeps the current workflow; High turns everything on. The slider sets the first N features in order; toggle individually for custom combinations. Some features are prompt-only and may not guarantee savings.</p>
+      <p class="hint text-xs leading-relaxed text-slate-400">Reduce token waste in the Worker pipeline. Low (all off) keeps the current workflow; High turns everything on. The slider sets the first N features in order; toggle individually for custom combinations. Some features are prompt-only and may not guarantee savings.</p>
       <div class="savings-slider-row flex items-center gap-3 mt-1">
         <span class="text-[10px] text-slate-500 shrink-0">Low</span>
         <input type="range" id="savingsSlider" min="0" max="7" value="0" step="1"
@@ -375,7 +375,7 @@
           <input type="checkbox" class="savings-cb" data-key="compactReports" aria-label="Compact reports">
           <span class="switch-track"><span class="switch-thumb"></span></span>
           <span class="savings-label text-xs text-slate-200">Compact reports</span>
-          <span class="savings-desc text-[10px] text-slate-500">Trim repetitive tool output sent to director</span>
+          <span class="savings-desc text-[10px] text-slate-500">Trim repetitive tool output sent to Orchestrator</span>
         </label>
         <label class="savings-switch flex items-center gap-2.5 cursor-pointer">
           <input type="checkbox" class="savings-cb" data-key="selectiveShots" aria-label="Selective shots">
@@ -387,19 +387,19 @@
           <input type="checkbox" class="savings-cb" data-key="taskTemplates" aria-label="Task templates">
           <span class="switch-track"><span class="switch-thumb"></span></span>
           <span class="savings-label text-xs text-slate-200">Task templates</span>
-          <span class="savings-desc text-[10px] text-slate-500">Reusable concise builder instructions</span>
+          <span class="savings-desc text-[10px] text-slate-500">Reusable concise Worker instructions</span>
         </label>
         <label class="savings-switch flex items-center gap-2.5 cursor-pointer">
           <input type="checkbox" class="savings-cb" data-key="localPlanning" aria-label="Local planning">
           <span class="switch-track"><span class="switch-thumb"></span></span>
           <span class="savings-label text-xs text-slate-200">Local planning</span>
-          <span class="savings-desc text-[10px] text-slate-500">Delegate investigation to builder in brief</span>
+          <span class="savings-desc text-[10px] text-slate-500">Delegate investigation to Worker in brief</span>
         </label>
         <label class="savings-switch flex items-center gap-2.5 cursor-pointer">
           <input type="checkbox" class="savings-cb" data-key="repoMap" aria-label="Repo map">
           <span class="switch-track"><span class="switch-thumb"></span></span>
           <span class="savings-label text-xs text-slate-200">Repo map</span>
-          <span class="savings-desc text-[10px] text-slate-500">Supply bounded workspace file map to builder</span>
+          <span class="savings-desc text-[10px] text-slate-500">Supply bounded workspace file map to Worker</span>
         </label>
         <label class="savings-switch flex items-center gap-2.5 cursor-pointer">
           <input type="checkbox" class="savings-cb" data-key="localRepair" aria-label="Local repair">
@@ -418,15 +418,15 @@
     <span class="sb-job" id="sbJob">idle</span>
     <span class="sb-time" id="sbTime"></span>
   </div>
-  <div class="sb-mid" title="Tokens the director re-sends on the latest call: cached share and fresh share of the context window">
+  <div class="sb-mid" title="Tokens the Orchestrator re-sends on the latest call: cached share and fresh share of the context window">
     <span class="ctxlabel">context</span>
     <div class="ctxbar"><i class="ctx-total" id="ctxTotal"></i><i class="ctx-fresh" id="ctxFresh"></i></div>
     <span class="sb-num" id="ctxText">0 / 272k</span>
   </div>
   <div class="sb-right">
-    <span title="Director throughput">dir <b id="sbDirTps">—</b></span>
+    <span title="Orchestrator throughput">orch <b id="sbDirTps">—</b></span>
     <span class="sep">·</span>
-    <span title="Builder throughput">qwen4 <b id="sbBuilderTps">—</b></span>
+    <span title="Worker throughput">qwen4 <b id="sbBuilderTps">—</b></span>
     <span class="sep telemetry-extra">·</span>
     <span class="telemetry-extra" title="Plan usage">gpt <b id="sbLimits">5h — · wk —</b></span>
     <span class="sep">·</span>

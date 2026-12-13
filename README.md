@@ -1,16 +1,38 @@
 # Orca Harness
 
-*Premium intelligence. Local execution.*
+I built Orca Harness because I was spending my Astra 6.3 budget on the same loop over and over. Edit a file, run a check, read the log, try again.
 
-A two-column web harness for the Astra director + qwen4 builder workflow, built on
-Codex's **own** app-server protocol instead of screen-scraping a terminal.
+Now Astra 6.3 is the **Orchestrator**. It sets the goal and decides whether the result holds up. **Qwen 4** is the **Worker** on my RTX 3090. It edits the files, runs the checks and sends back a short report with screenshots. The longer the debugging loop, the more work I can keep off the paid model.
 
-- **Director (left):** a real Codex thread (`codex app-server`) with the
+You can try this on a consumer GPU if the model and context fit in VRAM. Local inference still costs power, and savings depend on how much work you delegate.
+
+## VIGIL 07 in one session
+
+The early hull was a rounded white blockout. The reviewed result is an angular blue and white patrol craft with a light bar and glowing twin exhaust trails that clear the controls.
+
+![VIGIL 07 final patrol craft with separated streaks and twin exhaust trails](docs/images/vigil-07.png)
+
+<table>
+<tr>
+<th align="left">Early rounded white blockout</th>
+<th align="left">Glowing twin exhaust trails</th>
+</tr>
+<tr>
+<td><img src="docs/images/vigil-early.png" alt="Early rounded white VIGIL 07 blockout" width="420"></td>
+<td><img src="docs/images/vigil-exhaust.png" alt="VIGIL 07 glowing twin exhaust trails" width="420"></td>
+</tr>
+</table>
+
+## How it works
+
+A two-column web harness for the Astra 6.3 Orchestrator and Qwen 4 Worker workflow, built on Codex's own app-server protocol instead of screen-scraping a terminal.
+
+- **Orchestrator (left):** a real Codex thread (`codex app-server`) with the
   `hyper-gpt` profile's instructions, model, effort and sandbox. Streams native
   items: agent messages (live deltas), reasoning, shell commands with full output,
   file changes with diffs, MCP calls, web searches, plans and generated images.
-- **Builder (right):** the real Codex TUI (`codex`, same look as the codex-hyper
-  terminal) runs each builder step in **its own Windows Terminal tab**, titled
+- **Worker (right):** the real Codex TUI (`codex`, same look as the codex-hyper
+  terminal) runs each worker step in **its own Windows Terminal tab**, titled
   `qwen-hyper · <job-id>`. The right column streams that same run live by
   rendering the session's own rollout into `.orchestrator/builder.log`; the short
   `.orchestrator/builder-report.md` opens under it. The terminal is the real
@@ -43,47 +65,47 @@ Or: `python server.py --port 4340 --dir "C:\Users\leonf\NextJs\some-project"`.
 Open <http://127.0.0.1:4340>. Set the workspace in the top bar (it is remembered).
 
 One job at a time. **Stop** interrupts the turn with `turn/interrupt` and kills
-the builder.
+the Worker.
 
-## The builder terminal
+## The Worker terminal
 
-The harness owns the builder launch so the real Codex TUI is the process doing the
+The harness owns the Worker launch so the real Codex TUI is the process doing the
 work (`builder_run.py`, called through `builder-run.cmd`):
 
-- The director's developer instructions are rewritten **in memory** to call
+- The Orchestrator's developer instructions are rewritten **in memory** to call
   `orca-harness/builder-run.cmd` instead of `qwen-exec.cmd`, and to expect the async
   return. The profile on disk is untouched; if the launcher file is missing the
   swap is skipped.
 - **One tab for everything.** A small dispatcher runs in a single Windows Terminal
   tab (title `qwen-hyper · orca-harness`) and reuses it for every step and every job.
-  It is started lazily on the first builder step and stays until you close it.
-- **The step is asynchronous.** The director's command returns at once with
+  It is started lazily on the first Worker step and stays until you close it.
+- **The step is asynchronous.** The Orchestrator's command returns at once with
   `[builder started]` — Codex kills a shell command after ~10 minutes, and holding
   it open for a whole Blender run is what left the TUI holding the folder lock (the
   744 stall). When the run's `task_complete` lands, a hidden watcher writes
   `.orchestrator/builder-report.md` and `.orchestrator/builder-result.json`, and the
-  harness sends the director a **new turn** with the report, the trace and this
-  run's shots. The director opens the shots, then accepts or writes the next task.
+  harness sends the Orchestrator a **new turn** with the report, the trace and this
+  run's shots. The Orchestrator opens the shots, then accepts or writes the next task.
 - **The second column mirrors the run** by rendering the session's own rollout into
   `.orchestrator/builder.log` in the shape the column understands (`exec` with the
   real command, `succeeded:`/`failed:` plus output, and `codex` narration). The
   terminal is the real process; the column is its live text.
-- **One job = one builder session.** The first step starts a session; every later
-  step in the same director thread is `codex resume <session> ... "task"`. A new
-  director thread (or a workspace switch) starts a fresh builder session. The
+- **One job = one Worker session.** The first step starts a session; every later
+  step in the same Orchestrator thread is `codex resume <session> ... "task"`. A new
+  Orchestrator thread (or a workspace switch) starts a fresh Worker session. The
   trace prints `session <id> | resumed` or `new session`.
-- **Watch live** in the Builder header opens a live Windows Terminal tab on
-  `builder.log` on demand. Settings → **Builder terminal** turns the visible tab
+- **Watch live** in the Worker header opens a live Windows Terminal tab on
+  `builder.log` on demand. Settings → **Worker terminal** turns the visible tab
   off; the step then runs headless and still streams into the right column.
-- An orphaned builder left by a crashed dispatcher is cleared before the next step,
-  and helpers spawn with no console, so only one builder tab can appear.
+- An orphaned Worker left by a crashed dispatcher is cleared before the next step,
+  and helpers spawn with no console, so only one Worker tab can appear.
 
-## The director's eyes, as a gate
+## Screenshot review
 
-A step that produced screenshots is only accepted after the director has actually
-looked: when the builder's result turn ends, the harness scans the director's own
+A step that produced screenshots is only accepted after the Orchestrator has actually
+looked: when the Worker's result turn ends, the harness scans the Orchestrator's own
 rollout for `view_image` calls on **this step's** PNGs. Fewer than two, and the
-turn is not accepted — it is bounced back to the director with the image paths and
+turn is not accepted — it is bounced back to the Orchestrator with the image paths and
 an explicit instruction to open them and name the defects. The gate decision
 (`shots`, `viewed`, `passed`, `bounced`) is written into the run record and shown
 in the log. A bounced turn is never bounced twice.
@@ -108,7 +130,7 @@ methods, so the semantics match the TUI:
 - **MCP tools** are Codex's own servers: list with schemas
   (`mcpServerStatus/list`), call one (`mcpServer/tool/call`), reload
   (`config/mcpServer/reload`).
-- **Models** come from `model/list`; "use for next turn" changes the director's
+- **Models** come from `model/list`; "use for next turn" changes the Orchestrator's
   model for subsequent turns.
 - **Compact** calls `thread/compact/start` on the current thread.
 
@@ -122,7 +144,7 @@ Slash commands in the composer: `/status /sessions /skills /mcp /models /compact
 - The profile is read from `~/.codex/hyper-gpt.config.toml` (`--profile-file` to
   change it): model, effort, verbosity, approval policy, sandbox and
   `developer_instructions` are passed to `thread/start`.
-- `CODEX_HOME` is forced for the app-server so the director cannot accidentally
+- `CODEX_HOME` is forced for the app-server so the Orchestrator cannot accidentally
   inherit the local model's home. `qwen-exec.cmd` still sets its own.
 - Each job also leaves `runs/<timestamp>/` with `brief.md`, `run.json` (thread id,
   usage, status) and `events.jsonl` (the rendered transcript).
@@ -151,9 +173,9 @@ Slash commands in the composer: `/status /sessions /skills /mcp /models /compact
 
 ## Bottom bar
 
-- **Context:** the input tokens the director re-sends on the latest call, with the
+- **Context:** the input tokens the Orchestrator re-sends on the latest call, with the
   cached share drawn dimmer, against the model's reported context window.
-- **dir TPS:** tokens per second of the last codex message (message timestamps +
+- **Orchestrator TPS:** tokens per second of the last codex message (message timestamps +
   content token count), not the whole turn including tool waits.
 - **qwen4 TPS:** live generation rate polled from the local vLLM Prometheus
   endpoint (default `http://127.0.0.1:8097/metrics`, `--metrics-url` to change).
@@ -189,18 +211,11 @@ Slash commands in the composer: `/status /sessions /skills /mcp /models /compact
 - The app-server is experimental in the CLI, so keep Codex updated; the protocol
   bundle can be inspected with `codex app-server generate-json-schema`.
 - If the app-server exits, the harness restarts it on the next action; persisted
-  threads are still resumable.
-- Serving blocks any path segment starting with `.` and common key/secret names.
-  The server binds localhost only.
+  threads remain available.
 
-## Bring your own local model
+## Model servers
 
-Two engines, two jobs: the **director** is a Codex thread (Codex CLI and a login are
-the prerequisite), and the **builder** is a local model served over HTTP, run by the
-same Codex CLI with its own profile. The builder stays on Codex CLI even if a
-director on another engine is added later.
-
-Settings -> **Local builder model** detects, it does not ask for a path:
+Settings -> **Model servers** finds local OpenAI-compatible endpoints:
 
 - **detect** probes the ports model servers ship on (11434 Ollama, 1234 LM Studio,
   8000/8097/8098 vLLM, 8080/8096 llama.cpp, 5001, 5000) and adds any other local
@@ -209,7 +224,7 @@ Settings -> **Local builder model** detects, it does not ask for a path:
   shows up.
 - **also scan the network** sweeps Tailscale peers and the local /24 (up to ~20 s).
 - Every endpoint that answers is listed with the model ids it serves. Clicking one
-  saves `{url, model}` in `state.json`; the next builder task runs on it.
+  saves `{url, model}` in `state.json`; the next Worker task runs on it.
 
 What gets used at launch (`builder_run.py`): it reads the saved choice and writes
 `$CODEX_HOME/orch-builder.config.toml` with a `model_providers` entry for that base
@@ -219,35 +234,35 @@ URL, then runs `codex -p orch-builder -m <model>`. No choice means the original
 **The server must speak the OpenAI Responses API.** Codex CLI 0.177+ refuses
 `wire_api = "chat"`, so the generated profile uses `wire_api = "responses"`. That
 works on vLLM and on Ollama 0.13.3+ (stateless Responses). A server that only
-offers `/v1/chat/completions` will list its models but the builder will fail at
+offers `/v1/chat/completions` will list its models but the Worker will fail at
 request time - check the version before blaming the harness.
 
-On a fresh machine the builder's Codex home is `~/.codex-orch` (or wherever
+On a fresh machine the Worker's Codex home is `~/.codex-orch` (or wherever
 `ORCH_BUILDER_CODEX_HOME` points); it is never your hand-managed `~/.codex`.
 
-## Builder terminal
+## Worker terminal
 
-Settings -> **Builder terminal** switches between the visible Windows Terminal tab
-(`qwen-hyper * <job>`) and a hidden run. The Builder column streams the transcript
+Settings -> **Worker terminal** switches between the visible Windows Terminal tab
+(`qwen-hyper * <job>`) and a hidden run. The Worker column streams the transcript
 either way; the tab is only a window onto the same process, so hiding it costs
 nothing.
 
 ### Vision model (optional, the eyes for shots)
 
-The builder is usually text-only and a local director may be too, so Settings also
+The Worker is usually text-only and a local Orchestrator may be too, so Settings also
 detects **vision** models (Qwen-VL, llava, moondream, minicpm-v, ...) and gives
-them their own picker. They never appear in the builder list, and the builder never
+them their own picker. They never appear in the Worker list, and the Worker never
 appears there. When one is picked:
 
-- every new screenshot is described before the director's next turn, and the
+- every new screenshot is described before the Orchestrator's next turn, and the
   descriptions are added to that turn (and to `.orchestrator/shots-vision.json`);
-- the eyes gate counts a described shot as a look, so a director that cannot open
+- the eyes gate counts a described shot as a look, so an Orchestrator that cannot open
   images is not locked out of accepting a step;
 - the vision server is called through the same OpenAI-compatible API
   (`/v1/chat/completions` with a data-URI image), so llama.cpp, vLLM and Ollama all
   work.
 
-Steering the director no longer wipes the Builder column: a resume (a steer or a
+Steering the Orchestrator no longer wipes the Worker column: a resume (a steer or a
 follow-up turn) keeps the transcript and appends `--- next step in this session ---`,
 while a brand-new brief still starts clean.
 
@@ -260,20 +275,20 @@ from zero: the browser's `Last-Event-ID` wins over `?since`, the server answers 
 resets the counter, is detected because the seq goes down). The page rebuilds a
 closed EventSource itself, watches for 90 s of silence while a turn runs, and polls
 `/api/state` every 5 s during a turn as a backstop. A reload should not be needed
-to see the director stream.
+to see the Orchestrator stream.
 
 ## Savings
 
-Settings -> **Savings** controls seven independent features that reduce token waste in the builder pipeline. The slider sets the first N features in order (0-7); toggle individually for custom combinations. All features default to off (Low = unchanged workflow).
+Settings -> **Savings** controls seven independent features that reduce token waste in the Worker pipeline. The slider sets the first N features in order (0-7); toggle individually for custom combinations. All features default to off (Low = unchanged workflow).
 
 | Feature | What it does |
 |---------|--------------|
-| Fresh trace | Scopes resumed builder traces to the current step only, not the full history. |
-| Compact reports | Trims repetitive tool output sent to the director, preserving outcomes and evidence. |
+| Fresh trace | Scopes resumed Worker traces to the current step only, not the full history. |
+| Compact reports | Trims repetitive tool output sent to the Orchestrator, preserving outcomes and evidence. |
 | Selective shots | Deduplicates redundant screenshot evidence while keeping requested visual checks. |
-| Task templates | Supplies reusable concise builder instructions so short briefs work. |
-| Local planning | Instructs the director to delegate investigation to the builder within the same brief. |
-| Repo map | Gives the builder a bounded workspace file map with refresh/invalidation. |
+| Task templates | Supplies reusable concise Worker instructions so short briefs work. |
+| Local planning | Instructs the Orchestrator to delegate investigation to the Worker within the same brief. |
+| Repo map | Gives the Worker a bounded workspace file map with refresh/invalidation. |
 | Local repair | Attempts one targeted correction and recheck on failed verification before reporting. |
 
 **Prompt-only features:** Task templates, local planning, and repo map are instruction-level; they shape prompts but do not guarantee token savings. Fresh trace, compact reports, selective shots, and local repair are execution-level and directly affect what is sent or stored.

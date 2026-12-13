@@ -230,7 +230,7 @@ function detectActivity() {
 
   let mode = "working";
   let label = "Working";
-  let secondary = "Waiting for a builder update.";
+  let secondary = "Waiting for a Worker update.";
   let detail = "";
 
   if (latest === "thinking") {
@@ -245,7 +245,7 @@ function detectActivity() {
     detail = after.join(" ");
     secondary = detail
       ? detail.length > 180 ? detail.slice(0, 177) + "..." : detail
-      : "Processing the Builder plan.";
+      : "Processing the Worker plan.";
   } else if (latest === "exec") {
     mode = "exec";
     label = "Running tool";
@@ -257,11 +257,11 @@ function detectActivity() {
         break;
       }
     }
-    secondary = detail ? detail : "Running the requested Builder tool.";
+    secondary = detail ? detail : "Running the requested Worker tool.";
   } else if (latest === "codex") {
     mode = "codex";
     label = "Working";
-    secondary = "Generating the Builder response.";
+    secondary = "Generating the Worker response.";
   }
 
   a.mode = mode;
@@ -595,7 +595,7 @@ function updateMetrics(metrics) {
     els.sbBuilderTps.textContent = prefill ? "working…"
       : idle ? "idle" : metrics.tps == null ? "—" : `${metrics.tps} tok/s`;
     els.sbBuilderTps.title = `vLLM generation rate over the last ~6s from ${metrics.source}` +
-      (metrics.working ? " · job running, builder inside a command" : "") +
+      (metrics.working ? " · job running, Worker inside a command" : "") +
       (metrics.running != null ? ` · ${metrics.running} request(s) running` : "");
     els.sbBuilderTps.style.color = prefill ? "var(--amber)"
       : !idle && metrics.tps > 0 ? "var(--green)" : "var(--muted)";
@@ -609,7 +609,7 @@ function updateMetrics(metrics) {
 function updateDirectorTps() {
   const tps = ui.job && ui.job.tps;
   els.sbDirTps.textContent = tps ? `${tps} tok/s` : "—";
-  els.sbDirTps.title = tps ? "director output tokens over the last turn's wall time" : "no turn measured yet";
+  els.sbDirTps.title = tps ? "Orchestrator output tokens over the last turn's wall time" : "no turn measured yet";
 }
 
 function updateWin() {
@@ -913,11 +913,11 @@ function addBuilderStep(text) {
   const sum = document.createElement("summary");
   sum.className = "builderstep-head";
   const first = (String(text).split("\n").find((l) => l.trim()) || "").slice(0, 120);
-  sum.textContent = first || "builder step finished";
-  sum.title = "the builder's result, fed back to the director";
+  sum.textContent = first.replace(/^Builder step finished/, "Worker step finished") || "Worker step finished";
+  sum.title = "the Worker's result, fed back to the Orchestrator";
   const body = document.createElement("div");
   body.className = "md";
-  body.innerHTML = mdToHtml(String(text));
+  body.innerHTML = mdToHtml(String(text).replace(/^Builder step finished/, "Worker step finished"));
   d.append(sum, body);
   els.orchLog.appendChild(d);
   scrollOrch();
@@ -1298,7 +1298,7 @@ function buildWorkerNodes(text) {
         const sum = document.createElement("summary");
         sum.className = "wchip wsum";
         sum.textContent = "brief · " + first;
-        sum.title = "click to read the task the director wrote";
+        sum.title = "click to read the task the Orchestrator wrote";
         const body = document.createElement("div");
         body.className = "wmd";
         body.innerHTML = mdToHtml(text);
@@ -2106,7 +2106,7 @@ async function loadCxStatus() {
     const card = cxCard("account", "", desc);
     els.cxStatusBody.appendChild(card);
     const modelCard = cxCard("model", ui.job && ui.job.model || "", 
-      `director: ${els.modelChip.textContent}\ncontext window: ${fmtNum(ui.contextWindow)}\n` +
+      `Orchestrator: ${els.modelChip.textContent}\ncontext window: ${fmtNum(ui.contextWindow)}\n` +
       `models available: ${(models.data || []).length}`);
     els.cxStatusBody.appendChild(modelCard);
     const threads = document.createElement("div");
@@ -2467,7 +2467,7 @@ function handleEvent(ev) {
       const line = gate.passed
         ? `eyes gate: opened ${(gate.viewed || []).length} of ${(gate.shots || []).length} shots`
         : `eyes gate: opened ${(gate.viewed || []).length} of ${(gate.shots || []).length} shots` +
-          (gate.bounced ? " - bounced back to the director" : " - not met");
+          (gate.bounced ? " - bounced back to the Orchestrator" : " - not met");
       addLine(gate.passed ? "raw" : "error", line);
       break;
     }
@@ -2491,7 +2491,7 @@ function addBriefChild(name, text) {
   card.className = "briefcard";
   card.id = id;
   card.open = false;                     // starts minimized; the arrow follows the real state
-  card.innerHTML = `<summary class="brief-head"><span>task brief \u2192 builder \u00B7 ${escapeHtml(name)}</span><span class="bstate">▸</span></summary>`;
+  card.innerHTML = `<summary class="brief-head"><span>task brief \u2192 Worker \u00B7 ${escapeHtml(name)}</span><span class="bstate">▸</span></summary>`;
   card.addEventListener("toggle", () => { card.querySelector(".bstate").textContent = card.open ? "▾" : "▸"; });
   const pre = document.createElement("pre");
   pre.textContent = text || "(empty)";
@@ -2700,13 +2700,13 @@ const SLASH_COMMANDS = [
   { cmd: "/sessions", desc: "native Codex sessions" },
   { cmd: "/skills", desc: "skills: list, toggle, save" },
   { cmd: "/mcp", desc: "MCP servers and tools" },
-  { cmd: "/models", desc: "models available to the director" },
-  { cmd: "/model", desc: "switch the director model", arg: "<id>" },
+  { cmd: "/models", desc: "models available to the Orchestrator" },
+  { cmd: "/model", desc: "switch the Orchestrator model", arg: "<id>" },
   { cmd: "/compact", desc: "compact this thread" },
   { cmd: "/steer", desc: "queue text into the running turn", arg: "<text>" },
   { cmd: "/now", desc: "interrupt and send now", arg: "<text>" },
   { cmd: "/queue", desc: "start a NEW job after the current one", arg: "<brief>" },
-  { cmd: "/stop", desc: "stop the director and the builder" },
+  { cmd: "/stop", desc: "stop the Orchestrator and the Worker" },
   { cmd: "/new", desc: "start a fresh session" },
 ];
 
@@ -2994,7 +2994,7 @@ async function applyDirectorModel() {
     if (!res.ok) throw new Error(data.error || "model change failed");
     els.modelChip.textContent = model;
     els.setModelMsg.textContent = `next turn uses ${model}`;
-    addLine("raw", `director model ? ${model}`);
+    addLine("raw", `Orchestrator model ? ${model}`);
   } catch (err) {
     els.setModelMsg.textContent = String(err);
   } finally {
@@ -3009,8 +3009,8 @@ async function showBuilderChoice() {
     const data = await res.json();
     const c = data.builder;
     els.setLocalSaved.textContent = c
-      ? `builder uses ${c.model} on ${c.url}`
-      : "builder uses the default: qwen4 on 127.0.0.1:8097";
+      ? `Worker uses ${c.model} on ${c.url}`
+      : "Worker uses the default: qwen4 on 127.0.0.1:8097";
     els.setLocalSaved.dataset.url = c ? c.url : "";
     els.setLocalSaved.dataset.model = c ? c.model : "";
   } catch {
@@ -3028,9 +3028,9 @@ async function pickBuilderModel(url, model, kind, maxModelLen) {
       body: JSON.stringify({ url, model, kind: kind || "", max_model_len: maxModelLen || null }),
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "could not save the builder model");
-    els.setLocalSaved.textContent = `builder uses ${data.builder.model} on ${data.builder.url}`;
-    addLine("raw", `builder model ? ${model} @ ${url}`);
+    if (!res.ok) throw new Error(data.error || "could not save the Worker model");
+    els.setLocalSaved.textContent = `Worker uses ${data.builder.model} on ${data.builder.url}`;
+    addLine("raw", `Worker model ? ${model} @ ${url}`);
     detectLocalModels();
   } catch (err) {
     els.setLocalSaved.textContent = String(err);
@@ -3044,7 +3044,7 @@ async function clearBuilderModel() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ clear: true }),
     });
-    addLine("raw", "builder model ? back to the default (qwen4 on 8097)");
+    addLine("raw", "Worker model ? back to the default (qwen4 on 8097)");
     detectLocalModels();
   } catch (err) {
     els.setLocalSaved.textContent = String(err);
@@ -3058,7 +3058,7 @@ async function showVisionChoice() {
     const data = await res.json();
     els.setVisionSaved.textContent = data.vision
       ? `vision uses ${data.vision.model} on ${data.vision.url}`
-      : "no vision model picked — screenshots are only described for a director that can see them";
+      : "no vision model picked — screenshots are only described for an Orchestrator that can see them";
     els.setVisionSaved.dataset.url = data.vision ? data.vision.url : "";
     els.setVisionSaved.dataset.model = data.vision ? data.vision.model : "";
   } catch {
@@ -3145,7 +3145,7 @@ async function detectLocalModels() {
         const none = document.createElement("div");
         none.className = "local-models";
         none.textContent = visionIds.length
-          ? "vision model only — it is in the vision section below, not a builder"
+          ? "vision model only — it is in the vision section below, not a Worker"
           : "server answered, but listed no chat models";
         card.appendChild(none);
       } else {
