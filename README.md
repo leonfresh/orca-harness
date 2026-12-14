@@ -97,6 +97,23 @@ start.cmd
 Or: `python server.py --port 4340 --dir "C:\Users\leonf\NextJs\some-project"`.
 Open <http://127.0.0.1:4340>. Set the workspace in the top bar (it is remembered).
 
+## Desktop window
+
+`orca-app.cmd` opens the harness in its own WebView2 window through pywebview:
+`pythonw orca_desktop.py` starts the server, waits for the page and shows it natively.
+Closing the window stops the server it started. Needs `pip install pywebview` once and
+the Edge WebView2 runtime (already on Windows 11).
+
+## Portable Windows package
+
+```
+python packaging/build_portable.py
+```
+
+Builds `dist/Orca-Harness-win64.zip`: the official Python 3.12 embeddable runtime,
+the app and an `Orca Harness.cmd` launcher, so testers do not install Python. They
+still need Codex, a Codex profile and a local Qwen endpoint. `dist/` is gitignored.
+
 One job at a time. **Stop** interrupts the turn with `turn/interrupt` and kills
 the Worker.
 

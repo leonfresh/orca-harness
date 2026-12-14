@@ -21,6 +21,10 @@ __pycache__/
 .venv/
 venv/
 
+# --- builds ---
+dist/
+packaging/cache/
+
 # --- os / editor ---
 .DS_Store
 Thumbs.db
