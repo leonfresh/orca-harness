@@ -1603,10 +1603,10 @@ class App:
         brief = job.brief
         # Belt and braces: compaction can strip the developer block, so the rule
         # also rides on every user turn where it cannot be lost.
-        if "Never use apply_patch" in (self.dev_instructions or DEFAULT_DIRECTOR_INSTRUCTIONS):
-            brief += ("\n\n(harness rule: you are the orchestrator. Do not create or edit "
-                      "source files directly - write a task file under .orchestrator/ and "
-                      "run the builder instead.)")
+        brief += ("\n\n(harness rule: you are the orchestrator. Do not create or edit "
+                  "source files directly - never use apply_patch/write_file on project "
+                  "files. Write a task file under .orchestrator/ and run the builder "
+                  "instead.)")
         if self.sees_images():
             # Belt and braces for a thread whose developer instructions predate this
             # rule: the text-only builder must never be told to look at a picture.
