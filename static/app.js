@@ -2108,6 +2108,11 @@ function clearFollowUp() {
 
 async function sendFollowUp(text, mode = "auto") {
   try {
+    // Remember which job was on screen BEFORE the request. SSE can deliver the new
+    // job's start event (and update ui.job) before this POST returns; comparing with
+    // the post-event ui.job then mistook every new turn for a steer into itself and
+    // drew the same message twice.
+    const prevJobId = ui.job && ui.job.id ? String(ui.job.id) : "";
     const res = await fetch("/api/steer", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -2118,7 +2123,7 @@ async function sendFollowUp(text, mode = "auto") {
     if (!res.ok) { addLine("error", data.error || "follow-up failed"); return false; }
     // A steer into the job already on screen reuses its id, so echoBrief would dedupe
     // it away; show that text as its own bubble instead.
-    if (data.job && ui.job && data.job.id === ui.job.id) {
+    if (data.job && prevJobId && String(data.job.id) === prevJobId) {
       // A steer into the job on screen is not a new job: keep it out of data-job
       // (several steers can share one job) and let its steer card link to it.
       const pendingTurn = data.turn_id || data.pending_turn || nextPendingTurnId();
