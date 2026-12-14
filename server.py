@@ -1585,12 +1585,23 @@ class App:
             log(f"gate bounce failed: {exc}")
 
     # -- the builder's async result ----------------------------------------
+    def _kick_result_poll(self) -> None:
+        """One delivery attempt, never two at once. Called by the builder thread and, as a
+        safety net, by the state poll the page drives - a finished step must reach the
+        director even if that one thread has died."""
+        if getattr(self, "_result_busy", False):
+            return
+        self._result_busy = True
+        try:
+            self._poll_builder_result()
+        except Exception as exc:
+            log(f"builder result poll error: {exc}")
+        finally:
+            self._result_busy = False
+
     def builder_loop(self) -> None:
         while True:
-            try:
-                self._poll_builder_result()
-            except Exception as exc:
-                log(f"builder result poll error: {exc}")
+            self._kick_result_poll()
             time.sleep(1.0)
 
     def _thread_of(self, job_id: str) -> str:
@@ -1656,9 +1667,16 @@ class App:
         # wait for that so the director cannot start a second step in the gap.
         if os.path.exists(self._orch_path("builder-active.json")):
             return
-        with self.lock:
+        # Never wait on the lock here: a turn that holds it can wedge this poll forever,
+        # and a finished builder step then sits undelivered (Leon, 2026-12-14: the FireChess
+        # PASS never came back). If it is busy, try again on the next tick.
+        if not self.lock.acquire(timeout=1.0):
+            return
+        try:
             live = bool(self.job and self.job.status in ("starting", "running", "stopping"))
             thread = thread or read_text_file(self._orch_path("orch-thread.txt"))
+        finally:
+            self.lock.release()
         if live or not thread:
             return
         shots = [str(p) for p in (result.get("shots") or [])]
@@ -3093,6 +3111,11 @@ class App:
 
     def state(self) -> dict:
         ws = self.workspace
+        # The page polls this every second, so it is also a second driver for delivery: if
+        # the builder thread ever stalls, a finished step still reaches the director.
+        if time.time() - getattr(self, "_last_result_kick", 0) > 3:
+            self._last_result_kick = time.time()
+            self._kick_result_poll()
         job = self.job or self.last_job
         started = float(getattr(job, "started", 0) or 0) if job else 0.0
         continuing = bool(job and job.kind == "resume")
