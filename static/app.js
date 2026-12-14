@@ -1190,12 +1190,57 @@ function healOrchLog() {
   scrollOrch();
 }
 
+// Link an existing unlinked steer bubble to a steer card with the same text and
+// remove the card's duplicate text. Called from both directions (SSE first or
+// POST response first) so event order cannot produce two copies of the message.
+function linkSteerCardToBubble(bubble, text) {
+  if (!bubble || !bubble.isConnected) return;
+  if (bubble.dataset.steerId) return;
+  const want = String(text || bubble.dataset.text || "").trim();
+  const card = [...document.querySelectorAll("#orchLog .steercard")]
+    .find((c) => !c.dataset.bubbleLinked && c.querySelector(".st-text") &&
+                 (c.querySelector(".st-text").textContent || "").trim() === want);
+  if (!card) return;
+  const cardId = card.id;
+  bubble.dataset.steerId = cardId;
+  if (card.dataset.steerTurn) bubble.dataset.steerTurn = card.dataset.steerTurn;
+  card.dataset.bubbleLinked = "1";
+  const stale = card.querySelector(".st-text");
+  if (stale) stale.remove();
+  ui.steerCardBubbleId = cardId;
+}
+
+// Find an unlinked bubble for this steer by its exact text, preferring one with
+// the same turn id. Steer bubbles carry a pending/steer marker, never data-job.
+function findSteerBubble(rec, text) {
+  const want = String(text || "").trim();
+  const bubbles = [...document.querySelectorAll("#orchLog .msg.briefmsg")].filter((node) => (
+    !node.dataset.steerId &&
+    (node.dataset.steerTurn || node.dataset.pendingTurn)
+  ));
+  if (rec.turn_id) {
+    const matched = bubbles.find((node) => (
+      (node.dataset.steerTurn === String(rec.turn_id) ||
+       node.dataset.pendingTurn === String(rec.turn_id)) &&
+      (node.dataset.text || node.textContent || "").trim() === want
+    ));
+    if (matched) return matched;
+  }
+  return bubbles.reverse().find((node) =>
+    (node.dataset.text || node.textContent || "").trim() === want) || null;
+}
+
 function steerCard(rec, identity) {
   const id = rec.id || "steer";
   const text = rec.text || "";
-  const bubble = identity && identity.bubble;
-  const represented = bubble && bubble.isConnected ? bubble : findSteerBubble(rec, text);
   const cardId = "steer-" + id;
+  // A state update for an existing card must keep its already-linked bubble
+  // (findSteerBubble skips linked bubbles so a new steer cannot steal one).
+  const linked = document.querySelector(
+    `#orchLog .msg.briefmsg[data-steer-id="${CSS.escape(cardId)}"]`
+  );
+  const bubble = (identity && identity.bubble) || linked;
+  const represented = bubble && bubble.isConnected ? bubble : findSteerBubble(rec, text);
   let card = document.getElementById(cardId);
   if (!card) {
     card = document.createElement("div");
@@ -1206,13 +1251,14 @@ function steerCard(rec, identity) {
   }
   const state = rec.state || "queued";
   card.className = "steercard " + state;
-  card.dataset.steerTurn = rec.turn_id || "";
+  card.dataset.steerTurn = rec.turn_id || card.dataset.steerTurn || "";
   card.querySelector(".st-head").textContent =
     state === "delivered" ? "STEER DELIVERED" :
     state === "interrupting" ? "INTERRUPTING · SENDING NOW" : "STEER QUEUED · AFTER NEXT TOOL CALL";
-  if (represented) {
+  if (represented && represented.isConnected) {
     represented.dataset.steerId = cardId;
-    represented.dataset.steerTurn = rec.turn_id || "";
+    if (rec.turn_id) represented.dataset.steerTurn = rec.turn_id;
+    card.dataset.bubbleLinked = "1";
     ui.steerCardBubbleId = cardId;
     const staleText = card.querySelector(".st-text");
     if (staleText) staleText.remove();
@@ -1227,20 +1273,6 @@ function steerCard(rec, identity) {
     textNode.textContent = text;
   }
   scrollOrch();
-}
-
-function findSteerBubble(rec, text) {
-  if (rec.turn_id) {
-    const matched = [...document.querySelectorAll("#orchLog .msg.briefmsg")].find((node) => (
-      node.dataset.steerTurn === String(rec.turn_id) && node.dataset.text === text
-    ));
-    if (matched) return matched;
-  }
-  if (ui.steerCardBubbleId) {
-    const matched = document.querySelector("#orchLog .msg.briefmsg[data-job], #orchLog .msg.briefmsg[data-pending-turn]");
-    if (matched && matched.dataset.text === text) return matched;
-  }
-  return null;
 }
 
 function addOrchItem(item) {
@@ -2087,11 +2119,13 @@ async function sendFollowUp(text, mode = "auto") {
     // A steer into the job already on screen reuses its id, so echoBrief would dedupe
     // it away; show that text as its own bubble instead.
     if (data.job && ui.job && data.job.id === ui.job.id) {
-      const pendingTurn = data.turn_id || data.pending_turn;
+      // A steer into the job on screen is not a new job: keep it out of data-job
+      // (several steers can share one job) and let its steer card link to it.
+      const pendingTurn = data.turn_id || data.pending_turn || nextPendingTurnId();
       const fb = addBriefMessage(text, [], null, pendingTurn);
       if (fb) {
-        if (data.job.id) fb.dataset.job = String(data.job.id);
-        if (pendingTurn) fb.dataset.steerTurn = String(pendingTurn);
+        fb.dataset.steerTurn = String(pendingTurn);
+        linkSteerCardToBubble(fb, text);
       }
     }
     else echoBrief(data.job, text, data.turn_id || data.pending_turn);
@@ -2714,7 +2748,9 @@ async function submitComposer() {
       const queuedBubble = addBriefMessage(text, [], null, pendingTurnId);
       if (queuedBubble) {
         queuedBubble.dataset.steerTurn = pendingTurnId;
-        if (data.job && data.job.id) queuedBubble.dataset.job = String(data.job.id);
+        // The SSE steer event may have arrived before this response; reconcile
+        // now so the steer card does not also print the same message text.
+        linkSteerCardToBubble(queuedBubble, text);
       }
     } catch (err) {
       addLine("error", "steer failed: " + err);
@@ -3950,6 +3986,148 @@ document.addEventListener("keydown", (e) => {
     stopJob();
   }
 });
+
+// ------------------------------------------------- right-click menu (WebView2)
+// pywebview disables WebView2's native context menu and text selection; the
+// desktop wrapper turns selection on and this gives right-click Copy/Paste back.
+let CTX_MENU = null;
+let CTX_TARGET = null;
+
+function hideCtxMenu() {
+  if (CTX_MENU) { CTX_MENU.remove(); CTX_MENU = null; }
+  CTX_TARGET = null;
+}
+
+function ctxEditable(node) {
+  if (!node || !node.closest) return null;
+  const el = node.closest("input, textarea, [contenteditable='true']");
+  if (!el) return null;
+  if (el.tagName === "INPUT" && /^(button|submit|reset|checkbox|radio|file|range|color)$/i.test(el.type)) return null;
+  return el;
+}
+
+function ctxCopySelection() {
+  const sel = window.getSelection();
+  const text = sel ? sel.toString() : "";
+  if (!text) return;
+  try {
+    if (document.execCommand("copy")) return;
+  } catch (err) { /* fall through to clipboard API */ }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).catch(() => {});
+  }
+}
+
+function ctxPaste(target) {
+  if (!target) return;
+  target.focus();
+  const insert = (text) => {
+    if (!text) return;
+    if (target.isContentEditable) {
+      document.execCommand("insertText", false, text);
+      return;
+    }
+    const start = target.selectionStart;
+    const end = target.selectionEnd;
+    if (typeof start === "number" && typeof end === "number") {
+      target.setRangeText(text, start, end, "end");
+      target.dispatchEvent(new Event("input", { bubbles: true }));
+    } else {
+      document.execCommand("insertText", false, text);
+    }
+  };
+  if (navigator.clipboard && navigator.clipboard.readText) {
+    navigator.clipboard.readText().then(insert).catch(() => {
+      try { document.execCommand("paste"); } catch (err) { /* denied */ }
+    });
+  } else {
+    try { document.execCommand("paste"); } catch (err) { /* denied */ }
+  }
+}
+
+function ctxSelectAll(target) {
+  if (target && target.tagName && /^(INPUT|TEXTAREA)$/.test(target.tagName)) {
+    target.focus();
+    target.select();
+    return;
+  }
+  if (target && target.isContentEditable) {
+    target.focus();
+    document.execCommand("selectAll");
+    return;
+  }
+  const block = target && target.closest &&
+    target.closest(".msg, .md, .cmd, pre, .briefcard, .briefmsg, .toolcard");
+  if (block) {
+    const range = document.createRange();
+    range.selectNodeContents(block);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    return;
+  }
+  document.execCommand("selectAll");
+}
+
+function showCtxMenu(x, y, editable) {
+  hideCtxMenu();
+  const sel = window.getSelection();
+  const hasSelection = Boolean(sel && sel.toString().length);
+  const items = [];
+  if (editable) {
+    items.push(["Cut", () => { editable.focus(); document.execCommand("cut"); }]);
+    items.push(["Copy", ctxCopySelection]);
+    items.push(["Paste", () => ctxPaste(editable)]);
+    items.push(["Select all", () => ctxSelectAll(editable)]);
+  } else {
+    items.push(["Copy", ctxCopySelection, !hasSelection]);
+    items.push(["Select all", () => ctxSelectAll(CTX_TARGET)]);
+  }
+  const menu = document.createElement("div");
+  menu.className = "ctx-menu";
+  menu.setAttribute("role", "menu");
+  for (const [label, action, disabled] of items) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "ctx-item";
+    btn.setAttribute("role", "menuitem");
+    btn.textContent = label;
+    if (disabled) btn.disabled = true;
+    btn.addEventListener("mousedown", (e) => e.preventDefault());
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      action();
+      hideCtxMenu();
+    });
+    menu.appendChild(btn);
+  }
+  menu.style.left = "0px";
+  menu.style.top = "0px";
+  menu.style.visibility = "hidden";
+  document.body.appendChild(menu);
+  const rect = menu.getBoundingClientRect();
+  const left = Math.min(Math.max(4, x), window.innerWidth - rect.width - 4);
+  const top = Math.min(Math.max(4, y), window.innerHeight - rect.height - 4);
+  menu.style.left = left + "px";
+  menu.style.top = top + "px";
+  menu.style.visibility = "";
+  CTX_MENU = menu;
+}
+
+document.addEventListener("contextmenu", (e) => {
+  if (e.target.closest && e.target.closest(".ctx-menu")) return;
+  e.preventDefault();
+  CTX_TARGET = e.target;
+  showCtxMenu(e.clientX, e.clientY, ctxEditable(e.target));
+});
+document.addEventListener("mousedown", (e) => {
+  const inside = e.target && e.target.closest && e.target.closest(".ctx-menu");
+  if (CTX_MENU && !inside) hideCtxMenu();
+}, true);
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && CTX_MENU) hideCtxMenu(); }, true);
+window.addEventListener("scroll", hideCtxMenu, true);
+window.addEventListener("resize", hideCtxMenu);
 
 fetch("/api/setup/health", { cache: "no-store" })
   .then((r) => r.json())

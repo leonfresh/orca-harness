@@ -3863,7 +3863,16 @@ class Handler(BaseHTTPRequestHandler):
                                 attachments=data.get("attachments") or [])
             except (ValueError, RuntimeError) as exc:
                 return self._json(409, {"error": str(exc)})
-            return self._json(202, {"job": job.public()})
+            body = {"job": job.public()}
+            # Tell the UI which turn this steer belongs to so its bubble and its
+            # steer card reconcile instead of showing the same text twice.
+            if job.steers:
+                last = job.steers[-1]
+                body["turn_id"] = last.get("turn_id") or job.active_turn_id
+                body["steer_id"] = last.get("id")
+            elif job.active_turn_id:
+                body["turn_id"] = job.active_turn_id
+            return self._json(202, body)
         if path == "/api/native/skills/toggle":
             data = self._read_json()
             try:

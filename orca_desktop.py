@@ -175,7 +175,8 @@ def main() -> int:
     import webview  # imported late so --help works without the GUI stack
 
     webview.create_window(APP_NAME, f"http://127.0.0.1:{port}/",
-                          width=1480, height=920, min_size=(1000, 640))
+                          width=1480, height=920, min_size=(1000, 640),
+                          text_select=True)
     threading.Thread(target=_set_window_icon,
                      args=(os.path.join(HERE, "orca.ico"),), daemon=True).start()
     try:
