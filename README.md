@@ -97,6 +97,15 @@ start.cmd
 Or: `python server.py --port 4340 --dir "C:\Users\leonf\NextJs\some-project"`.
 Open <http://127.0.0.1:4340>. Set the workspace in the top bar (it is remembered).
 
+## Setup wizard
+
+On a machine without a working setup, Orca Harness opens a first-run wizard (also in
+Settings > Run setup wizard). It checks that Codex CLI is installed and logged in
+(`codex login status`), lists the profiles in your Codex home or creates a minimal
+`<name>.config.toml` from a model your account can use, scans for a local model
+server and saves the choice in `state.json`, asks for a workspace folder, and can test
+both sides before finishing. Existing working setups skip it.
+
 ## Desktop window
 
 `orca-app.cmd` opens the harness in its own WebView2 window through pywebview:

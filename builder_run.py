@@ -185,12 +185,16 @@ def ensure_builder_profile(choice: dict) -> None:
 
 
 def builder_target() -> tuple:
-    """(profile, model) for this run: the saved choice, or the hyperqwen/qwen4 default."""
+    """(profile, model) for this run: the saved choice, or the legacy hyperqwen default."""
     choice = builder_choice()
     if choice:
         ensure_builder_profile(choice)
         return BUILDER_PROFILE, str(choice["model"])
-    return "hyperqwen", "qwen4"
+    if os.path.isfile(os.path.join(codex_home(), "hyperqwen.config.toml")):
+        return "hyperqwen", "qwen4"
+    raise RuntimeError(
+        "No local Worker model is selected. Open Settings > Local Worker model "
+        "(or run the setup wizard) and pick a model first.")
 
 
 # ------------------------------------------------------- the eyes, for a blind builder

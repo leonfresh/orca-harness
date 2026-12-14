@@ -29,6 +29,9 @@ const els = {
   previewImg: $("previewImg"), frameWrap: $("frameWrap"),
   drawerResize: $("drawerResize"),
   settingsToggle: $("settingsToggle"), settingsPanel: $("settingsPanel"), settingsClose: $("settingsClose"),
+  setupOverlay: $("setupOverlay"), setupBody: $("setupBody"), setupProgress: $("setupProgress"),
+  setupNext: $("setupNext"), setupBack: $("setupBack"), setupSkip: $("setupSkip"),
+  setupClose: $("setupClose"), setupMsg: $("setupMsg"), openSetup: $("openSetup"),
   setModel: $("setModel"), setModelApply: $("setModelApply"), setModelCustom: $("setModelCustom"),
   setModelMsg: $("setModelMsg"), setSkins: $("setSkins"), setFlow: $("setFlow"), setLocalUrl: $("setLocalUrl"),
   setLocalProbe: $("setLocalProbe"), setLocalList: $("setLocalList"),
@@ -3297,6 +3300,431 @@ function closeSettings() {
   els.settingsPanel.classList.remove("open");
 }
 
+// ------------------------------------------------------------------ setup wizard
+const setup = {
+  step: 0,
+  health: null,
+  profiles: [],
+  models: null,
+  modelsError: "",
+  selectedProfile: "",
+  newProfile: false,
+  newName: "orca-director",
+  newModel: "",
+  builderMsg: "",
+  testResult: null,
+  busy: false,
+};
+
+const SETUP_STEPS = ["Codex", "Director", "Worker", "Workspace", "Test"];
+
+function setupMsg(text, cls) {
+  if (!els.setupMsg) return;
+  els.setupMsg.textContent = text || "";
+  els.setupMsg.className = "setup-msg" + (cls ? " " + cls : "");
+}
+
+function setupProgressRender() {
+  if (!els.setupProgress) return;
+  els.setupProgress.innerHTML = SETUP_STEPS.map((name, i) =>
+    `<span class="setup-step ${i === setup.step ? "on" : i < setup.step ? "done" : ""}">${i + 1} · ${escapeHtml(name)}</span>`
+  ).join("");
+}
+
+async function setupLoadHealth() {
+  const res = await fetch("/api/setup/health", { cache: "no-store" });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "health check failed");
+  setup.health = data;
+  setup.profiles = data.profiles || [];
+  if (!setup.selectedProfile || !setup.profiles.some((p) => p.name === setup.selectedProfile)) {
+    const known = setup.profiles.some((p) => p.name === data.profile);
+    setup.selectedProfile = known ? data.profile : ((setup.profiles[0] && setup.profiles[0].name) || "");
+  }
+  return data;
+}
+
+async function setupLoadModels() {
+  if (setup.models) return;
+  try {
+    const res = await fetch("/api/native/models", { cache: "no-store" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "could not list models");
+    setup.models = (data.data || []).map((m) => ({ id: m.id, name: m.displayName || m.id, provider: m.provider || "" }));
+  } catch (err) {
+    setup.models = [];
+    setup.modelsError = String(err.message || err);
+  }
+}
+
+function setupCodexBody() {
+  const c = setup.health.codex || {};
+  const lines = [];
+  if (!c.found) {
+    lines.push("<p>Codex CLI was not found on PATH. Install it, then press Recheck:</p>");
+    lines.push("<p><code>npm install -g @openai/codex</code></p>");
+  } else {
+    lines.push(`<p>Found <code>${escapeHtml(c.path)}</code><br>${escapeHtml(c.version || "")}</p>`);
+    if (c.logged_in) {
+      lines.push(`<div class="setup-status ok">● ${escapeHtml(c.detail || "Logged in")}</div>`);
+    } else {
+      lines.push(`<div class="setup-status bad">○ Not logged in${c.detail ? " — " + escapeHtml(c.detail) : ""}</div>`);
+      lines.push("<p>Sign in from a terminal, then press Recheck here:</p>");
+      lines.push("<p><code>codex login</code></p>");
+      lines.push('<p class="hint">The harness never handles your password or tokens.</p>');
+    }
+  }
+  lines.push('<div class="setup-row"><button type="button" id="setupRecheck" class="ghost small">Recheck</button></div>');
+  return lines.join("");
+}
+
+function setupDirectorBody() {
+  const profiles = setup.profiles || [];
+  const bits = [];
+  bits.push("<p>Pick the Codex profile the Orchestrator uses, or create a minimal one from a model your account can use.</p>");
+  for (const p of profiles) {
+    const on = !setup.newProfile && setup.selectedProfile === p.name;
+    bits.push(`<button type="button" class="setup-card ${on ? "on" : ""}" data-profile="${escapeHtml(p.name)}">
+      <b>${escapeHtml(p.name)}</b>
+      <span>${escapeHtml(p.model || "no model set")}${p.provider ? " · " + escapeHtml(p.provider) : ""} · ${escapeHtml(p.file || "")}</span>
+    </button>`);
+  }
+  bits.push(`<button type="button" class="setup-card ${setup.newProfile ? "on" : ""}" id="setupNewProfileCard">
+    <b>+ Create a new profile</b>
+    <span>Writes &lt;name&gt;.config.toml in your Codex home with the model you choose.</span>
+  </button>`);
+  if (setup.newProfile) {
+    const opts = (setup.models || []).map((m) =>
+      `<option value="${escapeHtml(m.id)}" ${m.id === setup.newModel ? "selected" : ""}>${escapeHtml(m.name)}${m.provider ? " — " + escapeHtml(m.provider) : ""}</option>`).join("");
+    bits.push(`<div class="setup-row">
+      <input type="text" id="setupNewName" value="${escapeHtml(setup.newName)}" placeholder="profile name, e.g. orca-director" spellcheck="false">
+    </div>
+    <div class="setup-row">
+      <select id="setupNewModelSelect">${opts || '<option value="">(no models listed — type one below)</option>'}</select>
+      <input type="text" id="setupNewModel" value="${escapeHtml(setup.newModel)}" placeholder="model id, e.g. gpt-5-codex" spellcheck="false">
+    </div>`);
+    if (setup.modelsError) bits.push(`<p class="hint">model list failed: ${escapeHtml(setup.modelsError)} — type the id instead.</p>`);
+  }
+  return bits.join("");
+}
+
+function setupWorkerBody() {
+  const b = setup.health && setup.health.builder;
+  const bits = [];
+  bits.push("<p>Pick the local model that does the coding. It must speak the OpenAI Responses API (vLLM, Ollama 0.13.3+).</p>");
+  if (b) bits.push(`<div class="setup-status ok">● Worker uses <b>${escapeHtml(b.model)}</b> on ${escapeHtml(b.url)}</div>`);
+  else if (setup.health && setup.health.builder_ready) bits.push('<div class="setup-status ok">● Using the default Worker (qwen4 on 127.0.0.1:8097)</div>');
+  else bits.push('<div class="setup-status bad">○ No local Worker model selected yet</div>');
+  bits.push(`<div class="setup-row">
+    <input type="text" id="setupLocalUrl" placeholder="or type a server url, e.g. http://127.0.0.1:11434/v1" spellcheck="false">
+    <button type="button" id="setupScan" class="primary small">Scan this PC</button>
+    <label class="hint"><input type="checkbox" id="setupNetwork"> scan network</label>
+  </div>`);
+  bits.push('<div class="local-list" id="setupLocalList"><p class="hint">click Scan this PC to find model servers</p></div>');
+  if (setup.builderMsg) bits.push(`<p class="hint">${escapeHtml(setup.builderMsg)}</p>`);
+  return bits.join("");
+}
+
+function setupWorkspaceBody() {
+  const ws = (setup.health && setup.health.workspace) || "";
+  return `<p>Choose the folder the Orchestrator will work in. Each job runs inside it.</p>
+    <div class="setup-row">
+      <input type="text" id="setupWorkspace" value="${escapeHtml(ws)}" spellcheck="false" autocomplete="off">
+    </div>
+    <p class="hint">Use a small test project for your first run.</p>`;
+}
+
+function setupTestBody() {
+  const t = setup.testResult;
+  const bits = ["<p>Check both sides before finishing.</p>"];
+  bits.push('<div class="setup-row"><button type="button" id="setupRunTest" class="primary small">Run checks</button></div>');
+  if (t) {
+    for (const [label, item] of [["Director", t.director], ["Worker", t.worker]]) {
+      const ok = item && item.ok;
+      bits.push(`<div class="setup-status ${ok ? "ok" : "bad"}">${ok ? "●" : "○"} ${label}: ${escapeHtml((item && item.detail) || "no result")}</div>`);
+    }
+  }
+  bits.push('<p class="hint">Finish saves the setup. You can rerun this wizard from Settings any time.</p>');
+  return bits.join("");
+}
+
+function setupRender() {
+  if (!setup.health) return;
+  setupProgressRender();
+  const body = [setupCodexBody, setupDirectorBody, setupWorkerBody, setupWorkspaceBody, setupTestBody][setup.step];
+  els.setupBody.innerHTML = body ? body() : "";
+  els.setupBack.disabled = setup.step === 0 || setup.busy;
+  els.setupNext.disabled = setup.busy;
+  els.setupNext.textContent = setup.step === 4 ? "Finish" : "Next";
+  if (setup.step === 0) {
+    const c = setup.health.codex || {};
+    if (!(c.found && c.logged_in)) els.setupNext.disabled = true;
+  }
+  if (setup.step === 1) {
+    if (!setup.newProfile && !setup.selectedProfile) els.setupNext.disabled = true;
+    if (setup.newProfile && (!setup.newName.trim() || !(setup.newModel || "").trim())) els.setupNext.disabled = true;
+  }
+  if (setup.step === 2) {
+    if (!setup.health.builder && !setup.health.builder_ready) els.setupNext.disabled = true;
+  }
+  wireSetupBody();
+}
+
+function wireSetupBody() {
+  const body = els.setupBody;
+  if (!body) return;
+  body.querySelectorAll(".setup-card[data-profile]").forEach((b) => {
+    b.addEventListener("click", () => {
+      setup.newProfile = false;
+      setup.selectedProfile = b.dataset.profile;
+      setupMsg("");
+      setupRender();
+    });
+  });
+  const recheck = $("setupRecheck");
+  if (recheck) recheck.addEventListener("click", async () => {
+    setupMsg("checking Codex…");
+    try { await setupLoadHealth(); setupMsg(""); } catch (err) { setupMsg(String(err.message || err), "bad"); }
+    setupRender();
+  });
+  const newCard = $("setupNewProfileCard");
+  if (newCard) newCard.addEventListener("click", async () => {
+    setup.newProfile = true;
+    setupMsg("loading models…");
+    await setupLoadModels();
+    if (!setup.newModel && setup.models && setup.models.length) setup.newModel = setup.models[0].id;
+    setupMsg("");
+    setupRender();
+  });
+  const nameInput = $("setupNewName");
+  if (nameInput) nameInput.addEventListener("input", () => { setup.newName = nameInput.value; els.setupNext.disabled = !(setup.newName.trim() && (setup.newModel || "").trim()); });
+  const modelInput = $("setupNewModel");
+  if (modelInput) modelInput.addEventListener("input", () => { setup.newModel = modelInput.value; els.setupNext.disabled = !(setup.newName.trim() && setup.newModel.trim()); });
+  const modelSelect = $("setupNewModelSelect");
+  if (modelSelect) modelSelect.addEventListener("change", () => {
+    if (modelSelect.value) { setup.newModel = modelSelect.value; if (modelInput) modelInput.value = modelSelect.value; els.setupNext.disabled = !setup.newName.trim(); }
+  });
+  const scan = $("setupScan");
+  if (scan) scan.addEventListener("click", () => setupScanLocal());
+  const test = $("setupRunTest");
+  if (test) test.addEventListener("click", () => setupRunTest());
+}
+
+async function setupScanLocal() {
+  const list = $("setupLocalList");
+  if (!list) return;
+  const custom = ($("setupLocalUrl") || {}).value || "";
+  const network = !!($("setupNetwork") && $("setupNetwork").checked);
+  list.innerHTML = `<p class="hint">${network ? "scanning the PC, tailnet and LAN…" : "scanning the PC…"}</p>`;
+  const params = new URLSearchParams();
+  if (custom.trim()) params.set("url", custom.trim());
+  if (network) params.set("network", "1");
+  try {
+    const res = await fetch("/api/local-models" + (params.toString() ? "?" + params.toString() : ""), { cache: "no-store" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "scan failed");
+    const found = (data.servers || []).filter((s) => s.ok || s.source === "saved");
+    list.innerHTML = "";
+    if (!found.length) {
+      list.innerHTML = '<p class="hint">no model servers answered. Start one (Ollama, LM Studio, vLLM, llama.cpp…), type its url above and scan again.</p>';
+      return;
+    }
+    for (const server of found) {
+      const roles = server.roles || {};
+      const chatIds = (server.models || []).filter((id) => !roles[id] || roles[id] === "chat");
+      const card = document.createElement("div");
+      card.className = "local-card" + (server.ok ? " on" : "");
+      const head = document.createElement("div");
+      head.className = "local-head";
+      head.textContent = (server.ok ? "● " : "○ ") + server.url + (server.kind ? ` · ${server.kind}` : "");
+      card.appendChild(head);
+      if (!server.ok) {
+        const err = document.createElement("div"); err.className = "local-models";
+        err.textContent = server.error || "not reachable"; card.appendChild(err);
+      } else if (!chatIds.length) {
+        const none = document.createElement("div"); none.className = "local-models";
+        none.textContent = "server answered, but listed no chat models"; card.appendChild(none);
+      } else {
+        const models = document.createElement("div"); models.className = "local-models";
+        for (const id of chatIds) {
+          const b = document.createElement("button");
+          b.type = "button"; b.className = "ghost small local-pick";
+          const sel = setup.health.builder && setup.health.builder.url === server.url && setup.health.builder.model === id;
+          b.textContent = (sel ? "✓ " : "") + id;
+          b.addEventListener("click", () => setupPickBuilder(server.url, id, server.kind, server.max_model_len));
+          models.appendChild(b);
+        }
+        card.appendChild(models);
+      }
+      list.appendChild(card);
+    }
+  } catch (err) {
+    list.innerHTML = `<p class="hint">scan failed: ${escapeHtml(String(err.message || err))}</p>`;
+  }
+}
+
+async function setupPickBuilder(url, model, kind, maxModelLen) {
+  setupMsg("saving Worker model…");
+  try {
+    const res = await fetch("/api/builder-model", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url, model, kind: kind || "", max_model_len: maxModelLen || null }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "could not save the Worker model");
+    await setupLoadHealth();
+    setup.builderMsg = `saved ${data.builder.model} on ${data.builder.url}`;
+    setupMsg("");
+    setupRender();
+    setupScanLocal();
+  } catch (err) {
+    setupMsg(String(err.message || err), "bad");
+  }
+}
+
+async function setupRunTest() {
+  setup.testResult = null;
+  setupRender();
+  setupMsg("running checks…");
+  try {
+    const res = await fetch("/api/setup/test", { cache: "no-store" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "checks failed");
+    setup.testResult = data;
+    const ok = data.director && data.director.ok && data.worker && data.worker.ok;
+    setupMsg(ok ? "both sides answered" : "some checks failed", ok ? "ok" : "bad");
+    setupRender();
+  } catch (err) {
+    setupMsg(String(err.message || err), "bad");
+  }
+}
+
+async function setupNextStep() {
+  if (setup.busy) return;
+  setupMsg("");
+  try {
+    if (setup.step === 0) {
+      await setupLoadHealth();
+      if (!(setup.health.codex.found && setup.health.codex.logged_in)) { setupRender(); return; }
+      setupMsg("loading models…");
+      await setupLoadModels();
+      setupMsg("");
+      setup.step = 1;
+      setupRender();
+      return;
+    }
+    if (setup.step === 1) {
+      setup.busy = true;
+      els.setupNext.disabled = true;
+      setupMsg("saving profile…");
+      let payload;
+      if (setup.newProfile) {
+        const name = setup.newName.trim();
+        const model = (setup.newModel || "").trim();
+        payload = { create_profile: { name, model }, profile: name, model };
+      } else {
+        const p = (setup.profiles || []).find((x) => x.name === setup.selectedProfile) || {};
+        payload = { profile: setup.selectedProfile, model: p.model || "" };
+        if (!payload.model) throw new Error("that profile has no model set — create a new profile or edit its file");
+      }
+      const res = await fetch("/api/setup", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "could not save the profile");
+      setup.health = data.health;
+      setup.profiles = data.health.profiles || [];
+      setup.selectedProfile = data.health.profile || setup.selectedProfile;
+      setupMsg("");
+      setup.step = 2;
+      setupRender();
+      return;
+    }
+    if (setup.step === 2) {
+      setup.step = 3;
+      setupRender();
+      return;
+    }
+    if (setup.step === 3) {
+      const path = (($("setupWorkspace") || {}).value || "").trim();
+      if (!path) throw new Error("enter a folder path");
+      setupMsg("saving workspace…");
+      const res = await fetch("/api/setup", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ workspace: path }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "could not use that folder");
+      els.workspace.value = data.health.workspace;
+      setup.health = data.health;
+      setupMsg("");
+      setup.step = 4;
+      setupRender();
+      return;
+    }
+    if (setup.step === 4) {
+      setup.busy = true;
+      els.setupNext.disabled = true;
+      setupMsg("saving setup…");
+      const res = await fetch("/api/setup", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ done: true }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "could not finish setup");
+      closeSetupWizard();
+      fetchState();
+      return;
+    }
+  } catch (err) {
+    setupMsg(String(err.message || err), "bad");
+  } finally {
+    setup.busy = false;
+    if (els.setupOverlay && !els.setupOverlay.hidden) {
+      setupRender();
+      if (els.setupMsg && els.setupMsg.classList.contains("bad")) {
+        els.setupMsg.className = "setup-msg bad";
+      }
+    }
+  }
+}
+
+function setupBackStep() {
+  if (setup.step > 0) {
+    setup.step -= 1;
+    setupMsg("");
+    setupRender();
+  }
+}
+
+async function openSetupWizard(step = 0) {
+  if (!els.setupOverlay) return;
+  setup.step = step;
+  setup.testResult = null;
+  setup.builderMsg = "";
+  setup.models = null;
+  setup.modelsError = "";
+  els.setupOverlay.hidden = false;
+  setupProgressRender();
+  els.setupBody.innerHTML = '<p class="hint">checking Codex…</p>';
+  try {
+    await setupLoadHealth();
+    setupMsg("");
+    setupRender();
+  } catch (err) {
+    els.setupBody.innerHTML = `<div class="setup-status bad">Could not check setup: ${escapeHtml(String(err.message || err))}</div>`;
+    setupMsg(String(err.message || err), "bad");
+  }
+}
+
+function closeSetupWizard() {
+  if (els.setupOverlay) els.setupOverlay.hidden = true;
+}
+
+if (els.setupNext) els.setupNext.addEventListener("click", setupNextStep);
+if (els.setupBack) els.setupBack.addEventListener("click", setupBackStep);
+if (els.setupSkip) els.setupSkip.addEventListener("click", closeSetupWizard);
+if (els.setupClose) els.setupClose.addEventListener("click", closeSetupWizard);
+if (els.openSetup) els.openSetup.addEventListener("click", () => { closeSettings(); openSetupWizard(0); });
+
 // ------------------------------------------------------------------ wire
 // Top-bar panels. These three buttons lost their handlers (a concurrent rewrite of this
 // file left them inert, Leon 2026-12-14 02:55: "clicking on history, codex, preview does
@@ -3499,6 +3927,11 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   // Close any open settings panel first
+  // Close the setup wizard first
+  if (els.setupOverlay && !els.setupOverlay.hidden) {
+    closeSetupWizard();
+    return;
+  }
   const openSettings = document.querySelector(".settings-panel.open");
   if (openSettings) {
     closeSettings();
@@ -3517,6 +3950,11 @@ document.addEventListener("keydown", (e) => {
     stopJob();
   }
 });
+
+fetch("/api/setup/health", { cache: "no-store" })
+  .then((r) => r.json())
+  .then((h) => { if (h && h.needs_setup) openSetupWizard(0); })
+  .catch(() => {});
 
 fetchState().then(async (st) => {
   connect();

@@ -143,7 +143,7 @@
     </div>
 
     <div class="worker-wrap">
-      <div class="workerlog rich" id="workerLog"><span class="muted">waiting for .orchestrator/builder.log…</span></div>
+      <div class="workerlog rich" id="workerLog"><span class="muted">Worker output will appear here when a task starts.</span></div>
       <div class="activity-bar" id="activityBar" hidden>
         <div class="activity-primary">
           <span class="activity-dot"></span>
@@ -295,6 +295,11 @@
   </div>
   <div class="settings-body">
     <section class="set-sec">
+      <h4>Setup</h4>
+      <p class="hint">Connect Codex, choose a director profile and pick your local Worker model.</p>
+      <button id="openSetup" class="ghost small" type="button">Run setup wizard</button>
+    </section>
+    <section class="set-sec">
       <h4>Orchestrator agent</h4>
       <p class="hint">Which Codex model runs the Orchestrator. Astra is the default; a change applies from the next turn.</p>
       <div class="set-row">
@@ -435,6 +440,29 @@
 </footer>
 
 <div class="tooltip" id="tooltip" hidden></div>
+
+<div class="setup-overlay" id="setupOverlay" hidden>
+  <section class="setup-modal" role="dialog" aria-modal="true" aria-labelledby="setupTitle">
+    <div class="setup-head">
+      <div class="setup-title">
+        <span class="dot pink"></span>
+        <div>
+          <h2 id="setupTitle">Set up Orca Harness</h2>
+          <p>Connect Codex, pick a director profile, then connect your local model.</p>
+        </div>
+      </div>
+      <button id="setupClose" class="ghost small" type="button" aria-label="Close setup">×</button>
+    </div>
+    <div class="setup-progress" id="setupProgress"></div>
+    <div class="setup-body" id="setupBody"></div>
+    <div class="setup-foot">
+      <button id="setupBack" class="ghost" type="button">Back</button>
+      <span class="setup-msg" id="setupMsg"></span>
+      <button id="setupSkip" class="ghost" type="button">Skip for now</button>
+      <button id="setupNext" class="primary" type="button">Next</button>
+    </div>
+  </section>
+</div>
 
 <script src="/static/app.js"></script>
 </body>

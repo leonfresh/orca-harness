@@ -90,6 +90,38 @@ AUDIO_EXTS = (".mp3", ".wav", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".flac")
 BUILDER_RUNNER = os.path.join(ROOT, "builder-run.cmd")
 QWEN_EXEC_RE = re.compile(r"[A-Za-z]:\\[^\s\"']*qwen-exec\.cmd", re.I)
 
+DEFAULT_DIRECTOR_INSTRUCTIONS = """# Orchestrator mode
+
+You are the orchestrator for this workspace. You do not implement features or edit source
+files yourself. Plan the work, delegate implementation to the local builder, review the
+result, verify it, and iterate until the acceptance checks pass.
+
+## Delegating to the builder
+
+Run the builder from the workspace root with:
+
+    C:\\orca\\qwen-exec.cmd .orchestrator\\task-N.md
+
+Before each builder run, write `.orchestrator/task-N.md` (a new N each time). Keep it under
+about 120 lines and make it stand alone, because the builder does not share your thread.
+Include: the goal in one sentence; the exact files to read and change, with paths and
+function or line ranges; the specific change to make; and the command or check that proves
+it worked.
+
+The builder is a local model: keep each step small and exact. It reports back briefly;
+details belong in `.orchestrator/log.md`. Never put secrets, keys or credentials in a task
+file or in your replies.
+
+## Rules
+
+1. Never create or edit source files, tests, assets or config yourself. The only files you
+   write are task briefs and a log under `.orchestrator/`.
+2. Review the builder's report and any screenshots before accepting a step. If a check
+   fails, write the smallest next task file that fixes it and run the builder again.
+3. When the work is done, report the result to the user: what changed, where, which checks
+   passed, and anything that remains unverified.
+"""
+
 SKIP_DIRS = {
     ".git", ".hg", ".svn", ".orchestrator", "node_modules", "dist", "build",
     ".next", ".nuxt", ".venv", "venv", "env", "__pycache__", ".cache",
@@ -570,6 +602,98 @@ def builder_choice_save(choice: dict | None) -> dict:
         st.pop("builder", None)
     state_save(st)
     return builder_choice()
+
+
+PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
+
+
+def find_codex_cli() -> str | None:
+    """The Codex launcher: PATH first, then the npm global shim."""
+    exe = shutil.which("codex")
+    if exe:
+        return exe
+    candidates = []
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        candidates.append(os.path.join(appdata, "npm", "codex.cmd"))
+    candidates.append(r"C:\nvm4w\nodejs\codex.cmd")
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def _run_quiet(argv: list[str], timeout: float = 15.0) -> tuple[int, str]:
+    flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout, creationflags=flags)
+        return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+    except (OSError, subprocess.SubprocessError) as exc:
+        return -1, str(exc)
+
+
+def list_profiles(codex_home: str) -> list[dict]:
+    """Profiles the director can use: <name>.config.toml and [profiles.*] in config.toml."""
+    profiles: list[dict] = []
+    seen: set[str] = set()
+
+    def add(name: str, data: dict, path: str) -> None:
+        if name in seen or not PROFILE_NAME_RE.match(name):
+            return
+        seen.add(name)
+        profiles.append({
+            "name": name,
+            "file": path,
+            "model": str(data.get("model") or ""),
+            "provider": str(data.get("model_provider") or ""),
+            "context_window": data.get("model_context_window"),
+        })
+
+    folder = codex_home
+    if os.path.isdir(folder):
+        for path in sorted(glob.glob(os.path.join(folder, "*.config.toml"))):
+            name = os.path.basename(path)[:-len(".config.toml")]
+            try:
+                with open(path, "rb") as fh:
+                    data = tomllib.load(fh)
+            except (OSError, tomllib.TOMLDecodeError):
+                data = {}
+            add(name, data if isinstance(data, dict) else {}, path)
+    cfg_path = os.path.join(folder, "config.toml")
+    try:
+        with open(cfg_path, "rb") as fh:
+            cfg = tomllib.load(fh)
+        for name, entry in (cfg.get("profiles") or {}).items():
+            if isinstance(entry, dict):
+                add(name, entry, cfg_path)
+    except (OSError, tomllib.TOMLDecodeError):
+        pass
+    return profiles
+
+
+def write_profile(codex_home: str, name: str, model: str, overwrite: bool = False) -> str:
+    """Create a minimal director profile; the harness supplies the rest in memory."""
+    if not PROFILE_NAME_RE.match(name):
+        raise ValueError("profile name must be 1-40 letters, digits, dots, dashes or underscores")
+    model = str(model or "").strip()
+    if not model or any(ch in model for ch in "\r\n\"'\\"):
+        raise ValueError("choose a model id without quotes or line breaks")
+    path = os.path.join(codex_home, f"{name}.config.toml")
+    if os.path.exists(path) and not overwrite:
+        raise FileExistsError(f"profile '{name}' already exists at {path}")
+    os.makedirs(codex_home, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("# Created by Orca Harness setup.\n")
+        fh.write(f'model = "{model}"\n')
+    return path
+
+
+def default_builder_ready() -> bool:
+    """A legacy hyperqwen/qwen4 profile still counts as a local Worker choice."""
+    legacy = os.path.join(os.path.expanduser("~"), ".codex-orch", "hyperqwen.config.toml")
+    raw = r"C:\Users\leonf\ai-os\dashboard\data\codex\raw-local\hyperqwen.config.toml"
+    return os.path.isfile(legacy) or os.path.isfile(raw)
 
 
 def vision_choice() -> dict:
@@ -1081,6 +1205,127 @@ class App:
                 log(f"profile read failed: {exc}")
             return {}
 
+    def apply_profile(self, profile: str, model: str | None = None) -> None:
+        self.profile = profile
+        self.profile_file = os.path.join(self.codex_home, f"{profile}.config.toml")
+        self.profile_data = self._load_profile()
+        self.context_window = int(self.profile_data.get("model_context_window")
+                                  or DEFAULT_CONTEXT_WINDOW)
+        self.profile_model = (model or self.profile_data.get("model") or "").strip()
+        self.model_provider = self.profile_data.get("model_provider")
+        self.effort = self.profile_data.get("model_reasoning_effort")
+        self.verbosity = self.profile_data.get("model_verbosity")
+        self.approval = self.profile_data.get("approval_policy") or "never"
+        self.sandbox = self.profile_data.get("sandbox_mode") or "danger-full-access"
+        self.dev_instructions = self.profile_data.get("developer_instructions")
+        with self.lock:
+            self._panel_thread_id = None
+
+    def setup_health(self) -> dict:
+        codex = find_codex_cli()
+        found = bool(codex)
+        version = ""
+        logged_in = False
+        detail = ""
+        if found:
+            _rc, out = _run_quiet([codex, "--version"])
+            version = next((line.strip() for line in out.splitlines() if line.strip()), "")
+            _rc, out = _run_quiet([codex, "login", "status"])
+            detail = next((line.strip() for line in out.splitlines() if line.strip()), "")
+            low = out.lower()
+            logged_in = ("logged in" in low and "not logged in" not in low
+                         and "no account" not in low and "not authenticated" not in low)
+        profiles = list_profiles(self.codex_home)
+        current_exists = os.path.isfile(self.profile_file) or any(
+            p["name"] == self.profile for p in profiles)
+        builder = builder_choice()
+        builder_default = default_builder_ready()
+        st = state_load()
+        setup = st.get("setup") if isinstance(st.get("setup"), dict) else {}
+        done = bool(setup.get("done"))
+        ready = bool(found and logged_in and current_exists and self.profile_model
+                     and (builder or builder_default))
+        return {
+            "setup_done": done,
+            "ready": ready,
+            "needs_setup": not done and not ready,
+            "codex": {"found": found, "path": codex or "", "version": version,
+                      "logged_in": logged_in, "detail": detail},
+            "profiles": profiles,
+            "profile": self.profile,
+            "profile_file": self.profile_file,
+            "model": self.profile_model,
+            "workspace": self.workspace,
+            "builder": builder or None,
+            "builder_ready": bool(builder or builder_default),
+            "codex_home": self.codex_home,
+        }
+
+    def save_setup(self, data: dict) -> dict:
+        profile = str(data.get("profile") or self.profile).strip()
+        model = str(data.get("model") or "").strip()
+        create = data.get("create_profile")
+        if isinstance(create, dict):
+            name = str(create.get("name") or profile).strip()
+            new_model = str(create.get("model") or model).strip()
+            write_profile(self.codex_home, name, new_model, bool(create.get("overwrite")))
+            profile, model = name, new_model
+        if not PROFILE_NAME_RE.match(profile):
+            raise ValueError("invalid profile name")
+        known = {p["name"]: p for p in list_profiles(self.codex_home)}
+        profile_path = os.path.join(self.codex_home, f"{profile}.config.toml")
+        if profile not in known and not os.path.isfile(profile_path):
+            raise ValueError(f"profile '{profile}' was not found in {self.codex_home}")
+        if not model and profile in known:
+            model = known[profile].get("model") or ""
+        if not model:
+            raise ValueError("choose a model for the director")
+        if not os.path.isfile(profile_path):
+            write_profile(self.codex_home, profile, model, overwrite=False)
+        self.apply_profile(profile, model)
+        st = state_load()
+        st["profile"] = profile
+        st["model"] = model
+        setup = st.get("setup") if isinstance(st.get("setup"), dict) else {}
+        setup.update({"profile": profile, "model": model})
+        if data.get("done"):
+            setup["done"] = True
+            setup["at"] = now_iso()
+            setup.setdefault("first_run", now_iso())
+        st["setup"] = setup
+        state_save(st)
+        return {"ok": True, "profile": profile, "model": model,
+                "done": bool(setup.get("done"))}
+
+    def setup_test(self) -> dict:
+        director = {"ok": False, "detail": ""}
+        try:
+            models = self.native_models()
+            items = models.get("data") or []
+            director = {"ok": bool(items),
+                        "detail": f"{len(items)} model(s) listed ({models.get('source')})"}
+            if not items:
+                director["detail"] = "app-server answered but listed no models"
+        except Exception as exc:
+            director = {"ok": False, "detail": str(exc)[:240]}
+        builder = builder_choice()
+        if not builder:
+            worker = {"ok": default_builder_ready(),
+                      "detail": ("using the default qwen4 on 127.0.0.1:8097"
+                                 if default_builder_ready()
+                                 else "no local Worker model selected")}
+        else:
+            try:
+                info = probe_endpoint(builder["url"], builder.get("kind") or "", "saved", 3.0)
+                if info.get("ok"):
+                    worker = {"ok": True,
+                              "detail": f"{builder['model']} on {builder['url']}"}
+                else:
+                    worker = {"ok": False, "detail": info.get("error") or "not reachable"}
+            except Exception as exc:
+                worker = {"ok": False, "detail": str(exc)[:240]}
+        return {"director": director, "worker": worker}
+
     def shutdown(self) -> None:
         try:
             self.server.stop()
@@ -1239,8 +1484,8 @@ class App:
         """The profile's developer instructions, with the builder command pointed at this
         harness's own launcher. The profile stays untouched on disk; the swap is in memory
         and logged, so the director runs the builder in the visible terminal from here on."""
-        text = self.dev_instructions
-        if not text or not os.path.isfile(BUILDER_RUNNER):
+        text = self.dev_instructions or DEFAULT_DIRECTOR_INSTRUCTIONS
+        if not os.path.isfile(BUILDER_RUNNER):
             return text
         text = QWEN_EXEC_RE.sub(BUILDER_RUNNER.replace("\\", "\\\\"), text)
         # The launcher is asynchronous: it returns at once so a long builder run can never
@@ -3412,6 +3657,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, APP.local_models(urls, network=network))
             except Exception as exc:
                 return self._json(503, {"error": str(exc)})
+        if path == "/api/setup/health":
+            assert APP
+            return self._json(200, APP.setup_health())
+        if path == "/api/setup/test":
+            assert APP
+            return self._json(200, APP.setup_test())
         if path == "/api/builder-model":
             return self._json(200, {"builder": builder_choice() or None})
         if path == "/api/vision-model":
@@ -3542,6 +3793,16 @@ class Handler(BaseHTTPRequestHandler):
                       "kind": str(data.get("kind") or "")[:32],
                       "max_model_len": data.get("max_model_len") or None}
             return self._json(200, {"builder": builder_choice_save(choice)})
+        if path == "/api/setup":
+            data = self._read_json()
+            try:
+                if data.get("workspace"):
+                    APP.set_workspace(str(data.get("workspace")))
+                if data.get("profile") or data.get("create_profile") or data.get("done"):
+                    APP.save_setup(data)
+            except (ValueError, FileExistsError, OSError) as exc:
+                return self._json(400, {"error": str(exc)})
+            return self._json(200, {"ok": True, "health": APP.setup_health()})
         if path == "/api/vision-model":
             data = self._read_json()
             if data.get("clear"):
@@ -3712,8 +3973,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Orca Harness web harness")
     ap.add_argument("--dir", default=None, help="initial workspace (default: ~/NextJs)")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
-    ap.add_argument("--profile", default=DEFAULT_PROFILE)
-    ap.add_argument("--model", default=DEFAULT_MODEL,
+    ap.add_argument("--profile", default=None,
+                    help=f"Codex profile for the director (default: saved, else {DEFAULT_PROFILE})")
+    ap.add_argument("--model", default=None,
                     help="model for the director; pass '' for the profile default")
     ap.add_argument("--codex-home", default=None,
                     help="CODEX_HOME for the director (default: ~/.codex)")
@@ -3729,10 +3991,14 @@ def main() -> int:
     args = ap.parse_args()
 
     saved = state_load()
+    setup = saved.get("setup") if isinstance(saved.get("setup"), dict) else {}
+    profile = args.profile or setup.get("profile") or saved.get("profile") or DEFAULT_PROFILE
+    model = (args.model if args.model is not None
+             else (setup.get("model") or saved.get("model") or ""))
     workspace = args.dir or saved.get("workspace") or DEFAULT_WORKSPACE
     if not os.path.isdir(workspace):
         workspace = DEFAULT_WORKSPACE
-    APP = App(workspace, args.profile, args.model, args.port, args.codex_home,
+    APP = App(workspace, profile, model, args.port, args.codex_home,
               args.context_window, args.metrics_url, args.profile_file,
               args.model_provider)
     APP.start()

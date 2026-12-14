@@ -56,8 +56,9 @@ FIRST_RUN = """Orca Harness - portable Windows build
 =========================================
 
 1. Double-click "Orca Harness.cmd".
-2. Your browser opens http://127.0.0.1:4340.
-3. Set the workspace folder in the top bar, then run a job.
+2. Your browser opens http://127.0.0.1:4340 and the setup wizard runs.
+3. Pick your Codex profile and local model; it saves them for next time.
+4. Set the workspace folder in the top bar, then run a job.
 
 You still need:
 - Codex CLI installed and signed in.
