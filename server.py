@@ -1554,6 +1554,21 @@ class App:
             "dashes, middots, arrows or curly quotes in a command; inside the python file "
             "use \\u escapes. And `rg`/`Select-String` exit 1 when they find nothing: that "
             "is a no-match, not a failure, so do not chase it.\n")
+        text += (
+            "\n## Computer use (the open_computer_use MCP tools)\n\n"
+            "For a task inside a native desktop app or a Windows dialog (not a website you "
+            "can check another way), you can drive the app through the open_computer_use "
+            "MCP server: list_apps, list_windows, get_app_state, click, "
+            "perform_secondary_action, scroll, drag, type_text, press_key, set_value. "
+            "Always call get_app_state for the app first, then act using an element_index "
+            "from that same state (prefer element_index over x/y), and call get_app_state "
+            "again after the action to verify. Keep the tree small with text_limit and "
+            "include_screenshot only when you need the picture. Never touch password "
+            "managers, banking, login or payment windows, never type passwords or secrets, "
+            "never click through UAC prompts, and ask Leon for a yes before anything that "
+            "sends, posts, buys, deletes or submits. Do not hand a computer-use task to the "
+            "builder unless it is clearly about one app, and if you do, the brief MUST tell "
+            "the text-only builder to pass include_screenshot:false to get_app_state.\n")
         # Append savings-based instructions if any flags are on
         _sav = load_savings(state_load())
         _sav_text = director_savings_instructions(_sav)
@@ -1586,6 +1601,12 @@ class App:
 
     def _input(self, job: Job) -> list[dict]:
         brief = job.brief
+        # Belt and braces: compaction can strip the developer block, so the rule
+        # also rides on every user turn where it cannot be lost.
+        if "Never use apply_patch" in (self.dev_instructions or DEFAULT_DIRECTOR_INSTRUCTIONS):
+            brief += ("\n\n(harness rule: you are the orchestrator. Do not create or edit "
+                      "source files directly - write a task file under .orchestrator/ and "
+                      "run the builder instead.)")
         if self.sees_images():
             # Belt and braces for a thread whose developer instructions predate this
             # rule: the text-only builder must never be told to look at a picture.
@@ -2095,10 +2116,17 @@ class App:
         try:
             self.server.ensure()
             if job.kind == "resume" and job.thread_id:
-                self.server.request("thread/resume", {
+                resume_params = {
                     "threadId": job.thread_id,
                     "cwd": self.workspace,
-                }, timeout=120)
+                }
+                # Codex compaction drops custom developer instructions from the
+                # replacement history, and a resumed thread keeps whatever it had.
+                # Re-send them every resume so the director role survives compaction.
+                instructions = self._director_instructions()
+                if instructions:
+                    resume_params["developerInstructions"] = instructions
+                self.server.request("thread/resume", resume_params, timeout=120)
                 self._compact_if_large(job)
             else:
                 result = self.server.request("thread/start", self._thread_params(), timeout=120)
