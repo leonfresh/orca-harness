@@ -2262,7 +2262,19 @@ class App:
                 turn_params["model"] = self.profile_model
             if self.effort:
                 turn_params["effort"] = self.effort
-            result = self.server.request("turn/start", turn_params, timeout=60)
+            # A compaction turn the harness just asked for can still be winding down on
+            # the app-server when its turn/completed notification arrives here; a
+            # turn/start in that gap is rejected with ActiveTurnNotSteerable { Compact }.
+            # Wait it out rather than fail Leon's message (2026-12-15).
+            deadline = time.time() + 20
+            while True:
+                try:
+                    result = self.server.request("turn/start", turn_params, timeout=60)
+                    break
+                except RuntimeError as exc:
+                    if "ActiveTurnNotSteerable" not in str(exc) or time.time() > deadline:
+                        raise
+                    time.sleep(0.4)
             turn = result.get("turn") or {}
             job.turn_id = job.turn_id or turn.get("id")
             with self.lock:
@@ -2447,6 +2459,10 @@ class App:
         if job is None:
             return
         if method == "turn/started":
+            if job.compacting is not None:
+                # The app-server's own compaction turn, not the director's turn: it must
+                # not become job.turn_id / active_turn_id or mark the job running yet.
+                return
             turn = params.get("turn") or {}
             job.turn_id = turn.get("id") or job.turn_id
             job.active_turn_id = job.turn_id
@@ -2514,6 +2530,7 @@ class App:
     def _on_turn_completed(self, job: Job, turn: dict) -> None:
         if job.compacting is not None:
             # A compaction turn, not the director finishing: never finish the job on it.
+            job.active_turn_id = None
             job.compacting.set()
             return
         job.active_turn_id = None
@@ -2562,8 +2579,9 @@ class App:
         iid = item.get("id")
         if itype == "contextCompaction":
             # Codex compacted the thread between turns. It is not the director's answer.
-            if done and job.compacting is not None:
-                job.compacting.set()
+            # Do NOT release _compact_if_large here: item/completed lands ~30 ms before
+            # turn/completed, and a turn/start sent in that gap is rejected with
+            # ActiveTurnNotSteerable { turn_kind: Compact } (Leon, 2026-12-15).
             return
         if itype == "userMessage":
             if not done:
