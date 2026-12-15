@@ -209,7 +209,9 @@ Slash commands in the composer: `/status /sessions /skills /mcp /models /compact
   persisted by Codex itself (under `CODEX_HOME`), so they survive a restart.
 - The profile is read from `~/.codex/hyper-gpt.config.toml` (`--profile-file` to
   change it): model, effort, verbosity, approval policy, sandbox and
-  `developer_instructions` are passed to `thread/start`.
+  `developer_instructions` are passed to `thread/start`. Director instructions are
+  reloaded before each job/resume, so edits to the profile apply without restarting
+  Orca Harness.
 - `CODEX_HOME` is forced for the app-server so the Orchestrator cannot accidentally
   inherit the local model's home. `qwen-exec.cmd` still sets its own.
 - Each job also leaves `runs/<timestamp>/` with `brief.md`, `run.json` (thread id,

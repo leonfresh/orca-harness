@@ -132,10 +132,10 @@ with tempfile.TemporaryDirectory() as tmp:
         os.environ["ORCH_BUILDER_CODEX_HOME"] = old
 
 # ------------------------------------------------ server update check + install
-check("parse_version compares tags", server.parse_version("v0.2.5") > server.parse_version("0.2.4"))
+check("parse_version compares tags", server.parse_version("v0.2.6") > server.parse_version("0.2.5"))
 
 
-def fake_release(tag="v0.2.5"):
+def fake_release(tag="v0.2.6"):
     return {"tag": tag, "url": "https://github.com/leonfresh/orca-harness/releases/tag/" + tag,
             "published_at": "2026-12-15T00:00:00Z",
             "assets": [{"name": "Orca-Harness-win64.zip",
@@ -143,11 +143,11 @@ def fake_release(tag="v0.2.5"):
                         "size": 10}]}
 
 
-info = server.check_for_update(force=True, fetcher=fake_release, current="0.2.4")
+info = server.check_for_update(force=True, fetcher=fake_release, current="0.2.5")
 check("newer release is detected with its zip asset",
-      info["update_available"] and info["latest"] == "v0.2.5"
+      info["update_available"] and info["latest"] == "v0.2.6"
       and info["asset"].get("name") == "Orca-Harness-win64.zip")
-same = server.check_for_update(force=True, fetcher=lambda: fake_release("v0.2.4"), current="0.2.4")
+same = server.check_for_update(force=True, fetcher=lambda: fake_release("v0.2.5"), current="0.2.5")
 check("same version is not an update", not same["update_available"])
 
 
@@ -155,7 +155,7 @@ def boom():
     raise RuntimeError("offline")
 
 
-err = server.check_for_update(force=True, fetcher=boom, current="0.2.4")
+err = server.check_for_update(force=True, fetcher=boom, current="0.2.5")
 check("offline check reports an error without crashing", not err["update_available"] and "offline" in err["error"])
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -164,9 +164,9 @@ with tempfile.TemporaryDirectory() as tmp:
     os.makedirs(root)
     with open(os.path.join(root, "server.py"), "w", encoding="utf-8") as fh:
         fh.write("old\n")
-    res = server.perform_update(root=root, fetcher=lambda: fake_release("v0.2.5"))
+    res = server.perform_update(root=root, fetcher=lambda: fake_release("v0.2.6"))
     check("non-portable build gets release url instead of self-update",
-          not res.get("ok") and res.get("portable") is False and "releases/tag/v0.2.5" in res.get("url", ""))
+          not res.get("ok") and res.get("portable") is False and "releases/tag/v0.2.6" in res.get("url", ""))
 
     # Portable install: zip installs app files only, keeps runtime and blocks zip-slip.
     portable = os.path.join(tmp, "Orca-Harness-win64")
@@ -198,6 +198,27 @@ with tempfile.TemporaryDirectory() as tmp:
           open(os.path.join(portable, "python.exe")).read() == ""
           and open(os.path.join(portable, "python312.dll")).read() == "runtime"
           and not os.path.exists(os.path.join(tmp, "evil.txt")))
+
+# ------------------------------------------------ director profile reload + worker tools note
+with tempfile.TemporaryDirectory() as tmp:
+    ws = os.path.join(tmp, "ws")
+    os.makedirs(ws)
+    profile_file = os.path.join(tmp, "test.config.toml")
+    with open(profile_file, "w", encoding="utf-8") as fh:
+        fh.write('developer_instructions = """OLD_PROFILE_INSTRUCTIONS"""\n')
+    app = server.App(workspace=ws, profile="test", model="gpt-test", port=4399,
+                     profile_file=profile_file)
+    before = app._director_instructions() or ""
+    check("director reads the profile's instructions",
+          "OLD_PROFILE_INSTRUCTIONS" in before)
+    with open(profile_file, "w", encoding="utf-8") as fh:
+        fh.write('developer_instructions = """NEW_PROFILE_INSTRUCTIONS"""\n')
+    after = app._director_instructions() or ""
+    check("director profile edits reload without restart",
+          "NEW_PROFILE_INSTRUCTIONS" in after and "OLD_PROFILE_INSTRUCTIONS" not in after)
+    check("director is told the worker's real tools",
+          "does NOT have" in after and "`read_exact`" in after
+          and "`write_file`" in after and "`exec_command`" in after)
 
 # ------------------------------------------------ result turn context line
 line = server.format_worker_context({"context": {"used": 59876, "window": 155648}, "step": 7})

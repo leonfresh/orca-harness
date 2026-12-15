@@ -49,7 +49,7 @@ STATE_FILE = os.path.join(ROOT, "state.json")
 
 # Version + in-app update check (Settings > Updates). Bump APP_VERSION and tag the same
 # version on GitHub when cutting a release; the page compares the two.
-APP_VERSION = "0.2.4"
+APP_VERSION = "0.2.5"
 GITHUB_RELEASE_REPO = "leonfresh/orca-harness"
 UPDATE_API_URL = "https://api.github.com/repos/%s/releases/latest" % GITHUB_RELEASE_REPO
 UPDATE_CACHE_SECS = 600
@@ -1700,7 +1700,12 @@ class App:
     def _director_instructions(self) -> str | None:
         """The profile's developer instructions, with the builder command pointed at this
         harness's own launcher. The profile stays untouched on disk; the swap is in memory
-        and logged, so the director runs the builder in the visible terminal from here on."""
+        and logged, so the director runs the builder in the visible terminal from here on.
+        The profile file is read fresh each time so instruction edits apply without a
+        restart of the harness."""
+        fresh = self._load_profile()
+        if fresh:
+            self.dev_instructions = fresh.get("developer_instructions")
         text = self.dev_instructions or DEFAULT_DIRECTOR_INSTRUCTIONS
         if not os.path.isfile(BUILDER_RUNNER):
             return text
@@ -1796,6 +1801,15 @@ class App:
             "sends, posts, buys, deletes or submits. Do not hand a computer-use task to the "
             "builder unless it is clearly about one app, and if you do, the brief MUST tell "
             "the text-only builder to pass include_screenshot:false to get_app_state.\n")
+        text += (
+            "\n## Worker tools (must be accurate in every task file)\n\n"
+            "The Worker can use `exec_command` (PowerShell; read with `Get-Content -LiteralPath` or "
+            "`rg -n`, and run checks), `write_stdin`, `write_file` for exact file content, "
+            "`generate_image`, and the `open_computer_use` MCP tools. It does NOT have "
+            "`read_exact`, `read_file`, `exec`, or `apply_patch`: never put those names in a "
+            "task file. Use `write_file` for whole files and small edits. Do not ask the Worker "
+            "to page through a large file in repeated chunks: name the function or line range, "
+            "and use `rg -n` to locate symbols first.\n")
         # Append savings-based instructions if any flags are on
         _sav = load_savings(state_load())
         _sav_text = director_savings_instructions(_sav)
