@@ -1332,7 +1332,7 @@ function cmdHash(s) {
 function buildWorkerNodes(text) {
   const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
   const nodes = [];
-  const isRole = (line) => /^(user|codex|thinking|exec|tokens used)\s*$/.test(line.trim());
+  const isRole = (line) => /^(user|steer|codex|thinking|exec|tokens used)\s*$/.test(line.trim());
   const execN = new Map();               // per-command occurrence, so one card's open state never spills onto another run of the same command
   let i = 0;
 
@@ -1372,6 +1372,24 @@ function buildWorkerNodes(text) {
   while (i < lines.length) {
     const role = lines[i].trim();
     if (/^-{6,}$/.test(role)) { i++; continue; }
+
+    if (role === "steer") {
+      i++;
+      const buf = [];
+      while (i < lines.length && !isRole(lines[i])) buf.push(lines[i++]);
+      const sec = document.createElement("div");
+      sec.className = "wsec wsteer";
+      const chip = document.createElement("div");
+      chip.className = "wchip";
+      chip.textContent = "steer sent to worker";
+      const body = document.createElement("div");
+      body.className = "wmd";
+      body.innerHTML = mdToHtml(buf.join("\n"));
+      sec.appendChild(chip);
+      sec.appendChild(body);
+      nodes.push(sec);
+      continue;
+    }
 
     if (role === "user" || role === "codex" || role === "thinking") {
       i++;
@@ -2548,6 +2566,13 @@ function handleEvent(ev) {
       if (ev.job_id && ui.job && ev.job_id !== ui.job.id) break;
       if (ev.steer) steerCard(ev.steer, ev.steerIdentity || null);
       break;
+    case "builder_steer":
+      // A chat steer also reached the Worker: it is working on new input now, so the
+      // previous step's Done popup goes away and the Worker column refreshes.
+      if (ui.freshSession || ui.pinnedJob) break;
+      showReport("");
+      fetchState();
+      break;
     case "worker":
       // A replayed chunk belongs to an older run: the hub keeps only the last
       // few minutes of events, so replay mixed projects' transcripts in one
@@ -2556,6 +2581,9 @@ function handleEvent(ev) {
       if (ev.replay || ui.freshSession || ui.pinnedJob) break;
       if (ev.reset) resetWorker(ev.text || "");
       else appendWorker(ev.text || "");
+      // The Worker producing output again means the previous step's report popup is
+      // stale and must not hang over the running step (Leon, 2026-12-15).
+      if ((ev.text || "").trim()) showReport("");
       setFlow("build");
       detectActivity();
       break;
@@ -2684,7 +2712,9 @@ async function fetchState() {
       setStatus("idle");
     }
     if (!ui.freshSession && st.worker && st.worker.text && (!ui.workerText || !st.running) && !ui.pinnedJob) resetWorker(st.worker.text);
-    if (!ui.freshSession && st.report && !ui.pinnedJob) showReport(st.report);
+    // The server owns whether a report is current: a null report while the Worker is
+    // on a newer step must hide the old popup, not leave it up (Leon, 2026-12-15).
+    if (!ui.freshSession && !ui.pinnedJob) showReport(st.report || "");
     renderBuilderMeta(st.jobs || []);
     const selectedRecently = Date.now() - (ui.previewSelectedAt || 0) < 2000;
     if (st.preview && !selectedRecently) setPreview(st.preview, { force: st.running, autoOpen: false });

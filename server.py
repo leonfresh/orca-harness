@@ -1667,6 +1667,106 @@ class App:
             return os.path.join(job.orch_dir, name)
         return self._orch_path(name)
 
+    def _builder_active(self) -> dict | None:
+        """The running builder step (builder-active.json), or None when no Worker is working."""
+        try:
+            with open(self._orch_path("builder-active.json"), "r", encoding="utf-8") as fh:
+                active = json.load(fh)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(active, dict):
+            return None
+        started = float(active.get("started") or 0)
+        if started and time.time() - started > 60 * 60:
+            return None
+        return active
+
+    def _builder_step_owner(self, active: dict) -> tuple[str, str]:
+        """(director thread id, director job id) that started the running builder step.
+        The tab dispatcher writes job into builder-active.json; a tab opened before that
+        field existed is resolved through the launcher's task->job pointer."""
+        job_id = str(active.get("job") or "")
+        if not job_id:
+            try:
+                with open(self._orch_path("builder-last-task.json"), "r", encoding="utf-8") as fh:
+                    last = json.load(fh)
+                same_task = os.path.normcase(os.path.abspath(str(last.get("task") or ""))) == \
+                    os.path.normcase(os.path.abspath(str(active.get("task") or "")))
+                if same_task:
+                    job_id = str(last.get("job") or "")
+            except (OSError, ValueError):
+                pass
+        return (self._thread_of(job_id), job_id) if job_id else ("", "")
+
+    def _send_builder_steer(self, pid: int, job_id: str, say: str, steer_id: str) -> bool:
+        """Type the steer into the visible builder TUI's console (builder_run.py --steer),
+        mirror it into that step's builder.log so the Worker column shows it, and tell the
+        page. Split from _steer_builder so the targeting logic can be tested offline."""
+        script = os.path.join(ROOT, "builder_run.py")
+        if pid <= 0 or not os.path.isfile(script):
+            return False
+        folder = os.path.join(self._orch_path("jobs"), job_id) if job_id else self._orch_path()
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError:
+            pass
+        tmp = os.path.join(folder, "steer-%s.txt" % steer_id)
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(say)
+        except OSError:
+            return False
+        env = os.environ.copy()
+        if job_id:
+            env["ORCH_JOB"] = job_id
+        ok = False
+        try:
+            proc = subprocess.run(
+                [sys.executable, script, "--steer", str(pid), tmp],
+                cwd=self.workspace, env=env, capture_output=True, text=True, timeout=20)
+            ok = proc.returncode == 0
+        except Exception as exc:
+            log(f"builder steer failed: {exc}")
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        if not ok:
+            log("builder steer was not injected: the Worker console did not accept input")
+            return False
+        try:
+            with open(os.path.join(folder, "builder.log"), "a", encoding="utf-8") as fh:
+                fh.write("\nsteer\n%s\n" % say)
+        except OSError:
+            pass
+        HUB.publish({"type": "builder_steer", "job_id": job_id or None,
+                     "steer": {"id": steer_id, "text": say, "state": "sent"}})
+        log(f"builder steered (job {job_id or '?'}): {say[:80]}")
+        return True
+
+    def _steer_builder(self, text: str, thread_id: str | None) -> bool:
+        """Forward a steer to the local builder when the step it is running belongs to
+        the same director session. A chat steer reaches the director as turn/steer; the
+        Worker must hear the same addendum instead of finishing the old task blind."""
+        text = " ".join(str(text or "").split())
+        if os.name != "nt" or not text or not thread_id:
+            return False
+        active = self._builder_active()
+        if not active:
+            return False
+        step_thread, step_job = self._builder_step_owner(active)
+        if not step_thread or step_thread != thread_id:
+            return False
+        try:
+            pid = int(active.get("pid") or 0)
+        except (TypeError, ValueError):
+            pid = 0
+        say = "[steer from Leon] " + text
+        if len(say) > 2000:
+            say = say[:1997] + "..."
+        return self._send_builder_steer(pid, step_job, say, uuid.uuid4().hex[:8])
+
     def watch_builder(self, job_id: str | None = None) -> dict:
         """Open a live Windows Terminal tab on one job's builder.log, on demand."""
         if os.name != "nt":
@@ -1878,7 +1978,11 @@ class App:
         for row in self.recent:
             if str(row.get("id") or "") == job_id:
                 return str(row.get("thread_id") or "")
-        return ""
+        try:
+            with open(os.path.join(RUNS, job_id, "run.json"), "r", encoding="utf-8") as fh:
+                return str((json.load(fh) or {}).get("thread_id") or "")
+        except (OSError, ValueError):
+            return ""
 
     def _pending_result(self):
         """(thread, path, result, finished) for a finished builder step nobody has delivered,
@@ -1892,7 +1996,17 @@ class App:
             order.append((current.id,
                           [os.path.join(current.orch_dir, "builder-result.json")]
                           if current.orch_dir else [self._orch_path("builder-result.json")]))
-        for row in sorted(self.recent, key=lambda r: r.get("started") or 0, reverse=True)[:12]:
+        # self.recent is the snapshot read at server start and is never refreshed, so a job
+        # started since then lives only in self.known; a step that finishes after the
+        # director moved to a newer brief sits in one of those (Leon, 2026-12-15: task
+        # 72126 PASS was never handed back).
+        rows = list(self.recent)
+        seen_ids = {str(r.get("id") or "") for r in rows}
+        for known_job in list(self.known.values()):
+            if known_job.id and known_job.id not in seen_ids:
+                seen_ids.add(known_job.id)
+                rows.append({"id": known_job.id, "started": known_job.started})
+        for row in sorted(rows, key=lambda r: r.get("started") or 0, reverse=True)[:12]:
             jid = str(row.get("id") or "")
             if jid and (current is None or jid != current.id):
                 order.append((jid, [os.path.join(self._orch_path("jobs", jid), "builder-result.json"),
@@ -2221,6 +2335,7 @@ class App:
                     job.send_now = None
                     log(f"interrupt failed: {exc}")
                     raise
+                self._steer_builder(text, job.thread_id)
                 return job
             try:
                 result = self.server.request("turn/steer", {
@@ -2232,12 +2347,18 @@ class App:
                        "turn_id": result.get("turnId") or job.active_turn_id}
                 job.steers.append(rec)
                 HUB.publish({"type": "steer", "job_id": job.id, "steer": rec})
+                self._steer_builder(text, job.thread_id)
                 return job
             except Exception as exc:
                 log(f"turn/steer failed, falling back to a follow-up turn: {exc}")
-                return self.start_job(text, attachments, kind="resume", thread_id=job.thread_id)
-        return self.start_job(text, attachments, kind="resume", thread_id=tid) if tid else \
+                followup = self.start_job(text, attachments, kind="resume", thread_id=job.thread_id)
+                self._steer_builder(text, job.thread_id)
+                return followup
+        followup = self.start_job(text, attachments, kind="resume", thread_id=tid) if tid else \
             self.start_job(text, attachments)
+        if tid:
+            self._steer_builder(text, tid)
+        return followup
 
     def kill_builder(self) -> list[int]:
         """Kill the qwen-exec chain for the local builder. turn/interrupt only ends the
@@ -2672,6 +2793,14 @@ class App:
         if report_ok and started and not continuing:
             try:
                 report_ok = os.stat(report_path).st_mtime >= started - 2
+            except OSError:
+                report_ok = False
+        active_started = float((self._builder_active() or {}).get("started") or 0)
+        if report_ok and active_started:
+            # A report written before the step now running belongs to the previous step:
+            # hide the popup while the Worker is working again (Leon, 2026-12-15).
+            try:
+                report_ok = os.stat(report_path).st_mtime >= active_started - 1
             except OSError:
                 report_ok = False
         if not report_ok:
@@ -3397,10 +3526,13 @@ class App:
         # job on screen (a new brief or a steer can start a job while a step is still
         # running). Follow the ACTIVE step, or the column sits empty while the tab works.
         follow_step = False
+        active_started = 0.0
         try:
             with open(self._orch_path("builder-active.json"), "r", encoding="utf-8") as fh:
-                step_job = str((json.load(fh) or {}).get("job") or "")
-        except (OSError, ValueError):
+                active_info = json.load(fh) or {}
+            step_job = str(active_info.get("job") or "")
+            active_started = float(active_info.get("started") or 0)
+        except (OSError, ValueError, TypeError, AttributeError):
             step_job = ""
         if step_job:
             step_dir = os.path.join(self._orch_path("jobs"), step_job)
@@ -3444,7 +3576,13 @@ class App:
         report = None
         if not self.worker_hidden and os.path.exists(report_path):
             try:
-                if continuing or not started or os.stat(report_path).st_mtime >= started - 2:
+                fresh = continuing or not started or \
+                    os.stat(report_path).st_mtime >= started - 2
+                if fresh and active_started:
+                    # The Worker is on a newer step now: the last step's report popup
+                    # stays hidden until THIS step writes its own (Leon, 2026-12-15).
+                    fresh = os.stat(report_path).st_mtime >= active_started - 1
+                if fresh:
                     with open(report_path, "r", encoding="utf-8", errors="replace") as fh:
                         report = fh.read(16 * 1024)
             except OSError:

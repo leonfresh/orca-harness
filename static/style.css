@@ -1107,6 +1107,8 @@ body[data-skin="cyberpunk"] {
 .wsec { margin: 10px 0; }
 .wchip { font-size: 9px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--pink); margin-bottom: 4px; }
 .wbrief .wchip { color: var(--blue); }
+.wsteer .wchip { color: var(--amber); }
+.wsteer .wmd { margin-top: 4px; padding: 6px 9px; border-left: 2px solid rgba(255, 191, 84, 0.45); }
 .wmd { color: #cfe0f7; font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
 .wmd p { margin: 0 0 6px; }
 .wmd ul, .wmd ol { margin: 4px 0 6px 18px; padding: 0; }

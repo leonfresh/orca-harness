@@ -1255,15 +1255,82 @@ def launcher(task: str, workdir: str) -> int:
     return 0
 
 
+def inject_console_text(pid: int, text: str) -> int:
+    """Type TEXT + Enter into another console's input buffer (the visible builder TUI).
+    The Codex TUI reads console key events, so this arrives exactly as if Leon typed it:
+    while it is working, Enter sends the words as a steer for the active turn. Returns the
+    number of input records written (0 on failure). Never touches any other window."""
+    if os.name != "nt" or not text:
+        return 0
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.windll.kernel32
+    k.FreeConsole()
+    if not k.AttachConsole(int(pid)):
+        return 0
+    try:
+        k.CreateFileW.restype = wintypes.HANDLE
+        h = k.CreateFileW("CONIN$", 0x80000000 | 0x40000000, 3, None, 3, 0, None)
+        if not h or h == wintypes.HANDLE(-1).value:
+            return 0
+        class KEY_EVENT_RECORD(ctypes.Structure):
+            _fields_ = [("bKeyDown", wintypes.BOOL), ("wRepeatCount", wintypes.WORD),
+                        ("wVirtualKeyCode", wintypes.WORD), ("wVirtualScanCode", wintypes.WORD),
+                        ("UnicodeChar", wintypes.WCHAR), ("dwControlKeyState", wintypes.DWORD)]
+        class EVENT_UNION(ctypes.Union):
+            _fields_ = [("KeyEvent", KEY_EVENT_RECORD)]
+        class INPUT_RECORD(ctypes.Structure):
+            _fields_ = [("EventType", wintypes.WORD), ("Event", EVENT_UNION)]
+
+        def rec(ch: str, down: bool, vk: int = 0):
+            r = INPUT_RECORD()
+            r.EventType = 1
+            r.Event.KeyEvent.bKeyDown = down
+            r.Event.KeyEvent.wRepeatCount = 1
+            r.Event.KeyEvent.wVirtualKeyCode = vk
+            r.Event.KeyEvent.wVirtualScanCode = 0
+            r.Event.KeyEvent.UnicodeChar = ch
+            r.Event.KeyEvent.dwControlKeyState = 0
+            return r
+
+        recs = []
+        for ch in text:
+            recs.append(rec(ch, True))
+            recs.append(rec(ch, False))
+        recs.append(rec("\r", True, 0x0D))
+        recs.append(rec("\r", False, 0x0D))
+        arr = (INPUT_RECORD * len(recs))(*recs)
+        written = wintypes.DWORD(0)
+        ok = k.WriteConsoleInputW(wintypes.HANDLE(h), arr, len(recs), ctypes.byref(written))
+        k.CloseHandle(wintypes.HANDLE(h))
+        return int(written.value) if ok else 0
+    finally:
+        k.FreeConsole()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("--tab", default=None)
     ap.add_argument("--job", default=None)
     ap.add_argument("--watch", action="store_true")
     ap.add_argument("--headless", action="store_true")
+    ap.add_argument("--steer", nargs=2, default=None, metavar=("PID", "FILE"))
     ap.add_argument("rest", nargs="*")
     args, _unknown = ap.parse_known_args()
     rest = args.rest
+    if args.steer:
+        try:
+            pid = int(args.steer[0])
+        except (TypeError, ValueError):
+            return 2
+        raw = read_text(args.steer[1], 16000)
+        text = " ".join(raw.split())
+        text = "".join(ch for ch in text if 32 <= ord(ch) <= 0xD7FF or 0xE000 <= ord(ch) <= 0xFFFF)
+        if not text:
+            return 2
+        written = inject_console_text(pid, text)
+        print(json.dumps({"ok": written > 0, "chars": written}))
+        return 0 if written > 0 else 1
     if args.tab:
         return dispatcher(args.tab, args.job or "")
     if args.watch:
