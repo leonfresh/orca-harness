@@ -61,6 +61,12 @@ IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 SELF_HEAL = (os.environ.get("ORCH_SELF_HEAL") or "process").strip().lower()
 STALL_SECS = float(os.environ.get("ORCH_STALL_SECS") or 300)   # builder.log silent this long = stalled
 STALL_EVERY = 5.0      # sample cadence; long enough to stay cheap, short enough to notice a stall
+# Worker sessions are never routinely auto-compacted (229 compactions = 2 h 37 m of one
+# thread on the 3090, Leon 2026-12-15). The profile keeps only a high safety limit; a
+# fresh Worker session starts instead when context passes FRESH_AT_TOKENS or when the
+# Orchestrator writes `.orchestrator/builder-fresh` before builder-run.
+FRESH_AT_TOKENS = int(os.environ.get("ORCH_FRESH_TOKENS") or 45000)
+COMPACT_SAFETY_FRACTION = 0.85
 
 STATUS = re.compile(r"unsupported call|Invalid base64|Process exited with code [1-9]|"
                     r"exit code [1-9]\b|Traceback \(most recent call last\)|HTTP [45]\d\d|"
@@ -143,6 +149,44 @@ def builder_choice() -> dict:
     return {}
 
 
+def compact_safety_limit(window: int) -> int:
+    """The one auto-compaction limit left in a Worker profile: a safety net near the top
+    of the window instead of the old routine limit that compacted every step."""
+    if window > 0:
+        return max(8000, int(window * COMPACT_SAFETY_FRACTION))
+    return 140000
+
+
+def ensure_compact_safety(path: str, window: int = 0) -> None:
+    """Lift model_auto_compact_token_limit in an existing profile to the safety net
+    (replacing e.g. the old 60k routine limit), leaving everything else in the file alone."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return
+    if not window:
+        m = re.search(r"(?m)^\s*model_context_window\s*=\s*(\d+)", text)
+        window = int(m.group(1)) if m else 0
+    wanted = compact_safety_limit(window)
+    line = "model_auto_compact_token_limit = %d" % wanted
+    pat = re.compile(r"(?m)^\s*model_auto_compact_token_limit\s*=\s*\d+[ \t]*$")
+    if pat.search(text):
+        new = pat.sub(line, text, count=1)
+    else:
+        m = re.search(r"(?m)^\s*model_context_window\s*=\s*\d+[ \t]*$", text)
+        if m:
+            new = text[:m.end()] + "\n" + line + text[m.end():]
+        else:
+            new = text.rstrip("\n") + "\n" + line + "\n"
+    if new != text:
+        try:
+            with open(path, "w", encoding="utf-8", newline="") as fh:
+                fh.write(new)
+        except OSError:
+            pass
+
+
 def ensure_builder_profile(choice: dict) -> None:
     """A Codex profile in the builder's own CODEX_HOME that points at the chosen server.
 
@@ -163,6 +207,7 @@ def ensure_builder_profile(choice: dict) -> None:
         window = 0
     if window > 0:
         lines.append("model_context_window = %d" % window)
+    lines.append("model_auto_compact_token_limit = %d" % compact_safety_limit(window))
     lines += [
         "",
         "[model_providers.orchbuilder]",
@@ -190,7 +235,9 @@ def builder_target() -> tuple:
     if choice:
         ensure_builder_profile(choice)
         return BUILDER_PROFILE, str(choice["model"])
-    if os.path.isfile(os.path.join(codex_home(), "hyperqwen.config.toml")):
+    legacy = os.path.join(codex_home(), "hyperqwen.config.toml")
+    if os.path.isfile(legacy):
+        ensure_compact_safety(legacy)
         return "hyperqwen", "qwen4"
     raise RuntimeError(
         "No local Worker model is selected. Open Settings > Local Worker model "
@@ -402,6 +449,92 @@ def session_to_resume(workdir: str) -> str:
     if thread and stored and thread != stored:
         return ""            # a different director thread is a different job
     return sid
+
+
+def rollout_context(rollout: str | None, max_bytes: int = 8 * 1024 * 1024) -> dict:
+    """Latest context usage from a rollout's token_count events: {'used', 'window'}.
+    Reads backwards in chunks, so a 250 MB rollout costs only a few KB."""
+    if not rollout:
+        return {}
+    try:
+        size = os.path.getsize(rollout)
+        with open(rollout, "rb") as fh:
+            chunk = 512 * 1024
+            while True:
+                start = max(0, size - chunk)
+                fh.seek(start)
+                blob = fh.read(size - start)
+                lines = blob.split(b"\n")
+                if start > 0:
+                    lines = lines[1:]
+                for raw in reversed(lines):
+                    if b"token_count" not in raw:
+                        continue
+                    try:
+                        rec = json.loads(raw.decode("utf-8", "replace"))
+                    except ValueError:
+                        continue
+                    if rec.get("type") != "event_msg":
+                        continue
+                    payload = rec.get("payload") or {}
+                    if payload.get("type") != "token_count":
+                        continue
+                    info = payload.get("info")
+                    if not isinstance(info, dict):
+                        continue
+                    usage = info.get("last_token_usage") or {}
+                    if not isinstance(usage, dict):
+                        continue
+                    used = usage.get("total_tokens")
+                    if used is None:
+                        used = (int(usage.get("input_tokens") or 0)
+                                + int(usage.get("output_tokens") or 0))
+                    used = int(used or 0)
+                    window = int(info.get("model_context_window") or 0)
+                    if used > 0:
+                        return {"used": used, "window": window}
+                if start == 0 or chunk >= max_bytes:
+                    return {}
+                chunk = min(chunk * 2, max_bytes)
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def session_context(workdir: str, session: str) -> dict:
+    """Context usage of a Worker session (its rollout lives in the builder's CODEX_HOME)."""
+    if not session:
+        return {}
+    root = os.path.join(codex_home(), "sessions")
+    rollout = find_rollout(root, 0, workdir, session)
+    return rollout_context(rollout) if rollout else {}
+
+
+def fresh_marker(workdir: str) -> str:
+    """The Orchestrator writes this file before builder-run to force a fresh Worker."""
+    return os.path.join(orch_root(workdir), "builder-fresh")
+
+
+def choose_resume(workdir: str) -> tuple[str, str]:
+    """(session to resume or '', why a fresh session is used instead).
+
+    A fresh Worker wins when the Orchestrator wrote `.orchestrator/builder-fresh`, or when
+    the mapped Worker session's context passed FRESH_AT_TOKENS. Routine auto-compaction is
+    off, so a fresh session with the Orchestrator's stand-alone task brief replaces it."""
+    resume = session_to_resume(workdir)
+    marker = fresh_marker(workdir)
+    if os.path.exists(marker):
+        try:
+            os.remove(marker)
+        except OSError:
+            pass
+        return "", "requested by the Orchestrator"
+    if resume and FRESH_AT_TOKENS > 0:
+        ctx = session_context(workdir, resume)
+        used = int(ctx.get("used") or 0)
+        if used and used >= FRESH_AT_TOKENS:
+            return "", "worker context %dk reached %dk" % (
+                round(used / 1000), round(FRESH_AT_TOKENS / 1000))
+    return resume, ""
 
 
 def rollout_session_id(path: str) -> str:
@@ -806,7 +939,9 @@ def finish_watch(workdir: str, task: str, resume: str, rollout: str | None,
     prev = load_session(workdir)
     thread = read_text(os.path.join(orch_root(workdir), "orch-thread.txt")).strip()
     same_thread = str(prev.get("thread") or "") == thread
-    steps = (int(prev.get("steps") or 0) + 1) if same_thread else 1
+    # A fresh session (resume == "") is step 1 even when it replaces an older session of
+    # the same Orchestrator thread (auto-fresh or builder-fresh).
+    steps = (int(prev.get("steps") or 0) + 1) if (same_thread and resume) else 1
     # Only a resumed run may fall back to the previous session id; a fresh session
     # (resume == "") must never inherit one, or a new director thread would map to
     # the old thread's builder and skip its /new.
@@ -849,6 +984,8 @@ def finish_watch(workdir: str, task: str, resume: str, rollout: str | None,
         "shots": _final_shots,
         "session": sid,
         "resumed": bool(resume),
+        "context": rollout_context(rollout),
+        "step": steps,
         "task": os.path.basename(task),
         "finished": time.time(),
     })
@@ -997,7 +1134,8 @@ def headless(task: str, workdir: str) -> int:
     """No visible tab: run the builder hidden, still stream into builder.log."""
     report = os.path.join(orch_dir(workdir), "builder-report.md")
     log = os.path.join(orch_dir(workdir), "builder.log")
-    resume = session_to_resume(workdir)
+    fresh_reason = os.environ.get("ORCH_FRESH") or ""
+    resume = "" if fresh_reason else session_to_resume(workdir)
     since = time.time()
     profile, model = builder_target()
     clear_report(report)
@@ -1212,7 +1350,9 @@ def launcher(task: str, workdir: str) -> int:
             enabled = bool(json.load(fh).get("enabled", True))
     except (OSError, ValueError, AttributeError):
         pass
-    resume = session_to_resume(workdir)
+    resume, fresh_reason = choose_resume(workdir)
+    if fresh_reason:
+        print("[builder] fresh Worker session: %s" % fresh_reason, flush=True)
     job = job or time.strftime("%H%M%S")
     since = time.time()
     try:
@@ -1230,7 +1370,8 @@ def launcher(task: str, workdir: str) -> int:
         if not isinstance(queue, list):
             queue = []
         queue.append({"seq": time.time_ns(), "task": task, "resume": resume,
-                      "since": since, "job": job, "added": time.time()})
+                      "fresh": fresh_reason, "since": since, "job": job,
+                      "added": time.time()})
         write_json(queue_path(workdir), queue)
         # The flat "last step" pointer the harness's retry button reads. One step at a
         # time, so the newest task is the one to repeat if a run stalls.
@@ -1243,8 +1384,11 @@ def launcher(task: str, workdir: str) -> int:
 
     # No tab: run hidden, detached, and let the harness deliver the result.
     args = [sys.executable, os.path.abspath(__file__), "--headless", workdir, task]
+    head_env = env_for_builder()
+    if fresh_reason:
+        head_env["ORCH_FRESH"] = fresh_reason
     try:
-        subprocess.Popen(args, cwd=workdir, env=env_for_builder(),
+        subprocess.Popen(args, cwd=workdir, env=head_env,
                          creationflags=CREATE_NO_WINDOW,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError as exc:

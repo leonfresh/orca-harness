@@ -24,9 +24,11 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
+import zipfile
 import urllib.error
 import urllib.request
 import uuid
@@ -44,6 +46,201 @@ STATIC = os.path.join(ROOT, "static")
 RUNS = os.path.join(ROOT, "runs")
 ATTACH = os.path.join(ROOT, "attachments")
 STATE_FILE = os.path.join(ROOT, "state.json")
+
+# Version + in-app update check (Settings > Updates). Bump APP_VERSION and tag the same
+# version on GitHub when cutting a release; the page compares the two.
+APP_VERSION = "0.2.4"
+GITHUB_RELEASE_REPO = "leonfresh/orca-harness"
+UPDATE_API_URL = "https://api.github.com/repos/%s/releases/latest" % GITHUB_RELEASE_REPO
+UPDATE_CACHE_SECS = 600
+_update_cache = {"at": 0.0, "data": None}
+HTTP_SERVER = None
+_RESTART_REQUESTED = False
+
+
+def parse_version(text: str) -> tuple:
+    """Numeric version parts: 'v0.2.4' -> (0, 2, 4)."""
+    parts = re.findall(r"\d+", str(text or ""))
+    return tuple(int(p) for p in parts[:4]) if parts else ()
+
+
+def is_portable_build(root: str | None = None) -> bool:
+    """The extracted Windows package (has its own python.exe and launcher) can replace
+    its own app files and restart. A git checkout only links to the release page."""
+    root = root or ROOT
+    return (os.path.isfile(os.path.join(root, "Orca Harness.cmd"))
+            and os.path.isfile(os.path.join(root, "python.exe")))
+
+
+def _pick_release_asset(assets) -> dict:
+    for asset in assets or []:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name") or "")
+        url = str(asset.get("browser_download_url") or "")
+        low = name.lower()
+        if low.endswith(".zip") and ("orca" in low or "win64" in low or "windows" in low):
+            if url.startswith("https://github.com/%s/releases/download/" % GITHUB_RELEASE_REPO):
+                return {"name": name, "url": url, "size": int(asset.get("size") or 0)}
+    return {}
+
+
+def fetch_latest_release(timeout: float = 5.0) -> dict:
+    req = urllib.request.Request(
+        UPDATE_API_URL,
+        headers={"User-Agent": "orca-harness/" + APP_VERSION,
+                 "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read(2_000_000).decode("utf-8", "replace"))
+    if not isinstance(data, dict):
+        raise ValueError("unexpected release response")
+    tag = str(data.get("tag_name") or "").strip()
+    return {
+        "tag": tag,
+        "url": str(data.get("html_url") or ""),
+        "published_at": data.get("published_at") or "",
+        "assets": data.get("assets") or [],
+    }
+
+
+def check_for_update(force: bool = False, fetcher=None, current: str | None = None) -> dict:
+    """Latest GitHub release vs this build. Cached for 10 minutes unless forced."""
+    current = current or APP_VERSION
+    now = time.time()
+    cached = _update_cache.get("data")
+    if (not force and cached and now - float(_update_cache.get("at") or 0) < UPDATE_CACHE_SECS):
+        result = dict(cached)
+    else:
+        try:
+            rel = (fetcher or fetch_latest_release)()
+            latest = str(rel.get("tag") or "")
+            result = {
+                "current": current,
+                "latest": latest,
+                "update_available": False,
+                "url": str(rel.get("url") or ""),
+                "published_at": str(rel.get("published_at") or ""),
+                "asset": _pick_release_asset(rel.get("assets")),
+                "portable": is_portable_build(),
+                "error": "",
+            }
+        except Exception as exc:
+            result = {"current": current, "latest": "", "update_available": False,
+                      "url": "https://github.com/%s/releases/latest" % GITHUB_RELEASE_REPO,
+                      "published_at": "", "asset": {}, "portable": is_portable_build(),
+                      "error": str(exc)[:200]}
+        _update_cache["at"] = now
+        _update_cache["data"] = result
+    result = dict(result)
+    latest = str(result.get("latest") or "")
+    result["current"] = current
+    result["update_available"] = bool(parse_version(latest)
+                                      and parse_version(latest) > parse_version(current))
+    return result
+
+
+def _update_skip(rel: str) -> bool:
+    """Files in the release zip that an update must not copy over the running install:
+    the embedded Python runtime (locked while python.exe runs) and the desktop.ini."""
+    norm = rel.replace("\\", "/").strip("/")
+    if not norm or norm.startswith("/") or ".." in norm.split("/"):
+        return True
+    name = norm.rsplit("/", 1)[-1].lower()
+    if name == "desktop.ini":
+        return True
+    if "/" in norm:
+        return not (norm.startswith("static/") or norm.startswith("docs/"))
+    if norm.lower().endswith((".dll", ".pyd", ".cat", ".zip", "._pth")):
+        return True
+    if name.startswith(("python", "libcrypto", "libssl", "libffi")):
+        return True
+    return False
+
+
+def download_update_zip(asset: dict, dest: str, timeout: float = 60.0) -> str:
+    url = str(asset.get("url") or "")
+    if not url.startswith("https://github.com/%s/releases/download/" % GITHUB_RELEASE_REPO):
+        raise ValueError("update asset url is not from this repository's releases")
+    req = urllib.request.Request(url, headers={"User-Agent": "orca-harness/" + APP_VERSION})
+    with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as fh:
+        total = 0
+        while True:
+            chunk = resp.read(256 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > 200 * 1024 * 1024:
+                raise ValueError("update download is too large")
+            fh.write(chunk)
+    return dest
+
+
+def install_update_zip(zip_path: str, root: str | None = None) -> dict:
+    """Copy the release's app files over the portable install, keeping the runtime."""
+    root = os.path.abspath(root or ROOT)
+    copied = skipped = 0
+    with tempfile.TemporaryDirectory(prefix="orca-update-") as tmp:
+        with zipfile.ZipFile(zip_path) as zf:
+            names = set(zf.namelist())
+            if "server.py" not in names or "builder_run.py" not in names:
+                raise ValueError("not an Orca Harness release package")
+            for info in zf.infolist():
+                rel = info.filename.replace("\\", "/")
+                if info.is_dir() or _update_skip(rel):
+                    continue
+                dest = os.path.abspath(os.path.join(tmp, rel))
+                try:
+                    if os.path.commonpath([os.path.abspath(tmp), dest]) != os.path.abspath(tmp):
+                        continue
+                except ValueError:
+                    continue
+                zf.extract(info, tmp)
+                target = os.path.join(root, rel.replace("/", os.sep))
+                parent = os.path.dirname(target)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                src = os.path.join(tmp, rel.replace("/", os.sep))
+                try:
+                    shutil.copy2(src, target)
+                    copied += 1
+                except OSError:
+                    skipped += 1
+    if copied == 0:
+        raise RuntimeError("the update package contained no app files")
+    return {"copied": copied, "skipped": skipped}
+
+
+def perform_update(root: str | None = None, fetcher=None) -> dict:
+    """Check, download the latest release zip, install it, and ask for a restart."""
+    root = os.path.abspath(root or ROOT)
+    info = check_for_update(force=True, fetcher=fetcher)
+    if info.get("error"):
+        return {"ok": False, "error": "update check failed: " + info["error"], "update": info}
+    if not info.get("update_available"):
+        return {"ok": False, "error": "already on the latest version", "update": info}
+    if not is_portable_build(root):
+        return {"ok": False, "portable": False, "url": info.get("url") or "",
+                "error": ("Automatic update is available in the portable Windows build; "
+                          "download this release from GitHub."), "update": info}
+    asset = info.get("asset") or {}
+    if not asset.get("url"):
+        return {"ok": False, "error": "the latest release has no Windows zip asset", "update": info}
+    with tempfile.TemporaryDirectory(prefix="orca-dl-") as tmp:
+        zpath = os.path.join(tmp, "update.zip")
+        download_update_zip(asset, zpath)
+        res = install_update_zip(zpath, root)
+    return {"ok": True, "restarting": True, "installed": info.get("latest"),
+            "current": info.get("current"), "copied": res["copied"],
+            "skipped": res["skipped"], "url": info.get("url") or ""}
+
+
+def spawn_restarted_server(argv: list[str] | None = None) -> None:
+    """Start this server again with the same arguments after an in-app update."""
+    cmd = [sys.executable, os.path.join(ROOT, "server.py")] + list(argv if argv is not None else sys.argv[1:])
+    flags = 0x08000000 if os.name == "nt" else 0
+    subprocess.Popen(cmd, cwd=ROOT, env=os.environ.copy(), creationflags=flags,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, close_fds=True)
 
 DEFAULT_WORKSPACE = os.path.join(os.path.expanduser("~"), "NextJs")
 DEFAULT_PORT = 4340
@@ -132,6 +329,26 @@ MAX_SCAN_SECONDS = 1.5
 PREVIEW_POLL = 1.0
 WORKER_POLL = 0.6
 _BUILDER_STEP_PREFIX = "Builder step finished ("
+
+
+def format_worker_context(result: dict) -> str:
+    """The 'Worker context: 44k / 155k · step 7' line for a builder result turn."""
+    ctx = result.get("context") if isinstance(result.get("context"), dict) else {}
+    try:
+        used = int(ctx.get("used") or 0)
+        window = int(ctx.get("window") or 0)
+    except (TypeError, ValueError):
+        return ""
+    if used <= 0:
+        return ""
+    if window > 0:
+        head = "Worker context: %dk / %dk" % (round(used / 1000), round(window / 1000))
+    else:
+        head = "Worker context: %dk" % round(used / 1000)
+    step = result.get("step")
+    if step:
+        head += " \u00b7 step %s" % step
+    return head
 TAIL_INITIAL = 24 * 1024
 TAIL_CHUNK = 24 * 1024
 
@@ -1515,6 +1732,16 @@ class App:
                 "plainly that you cannot see the picture and ask Leon to judge it.")
         text += (" If a call says `[builder busy]`, a step is already "
                  "running: end your turn and wait for its report instead.\n")
+        text += (
+            "\n## Worker session and context\n\n"
+            "Each builder result starts with `Worker context: used / window \u00b7 step N` from "
+            "the Worker's last turn. The Worker is NOT auto-compacted during a step; the "
+            "harness starts a fresh Worker session by itself when that context passes its "
+            "limit, and after /new. You can also force a fresh session for your next "
+            "`builder-run` by writing an empty file `.orchestrator/builder-fresh` first "
+            "(do that when the Worker repeats mistakes or the task changes direction). A "
+            "fresh Worker only knows your next task brief, so make every brief stand alone: "
+            "goal, exact files and changes, and the check that proves it.\n")
         _map_sav = load_savings(state_load())
         if _map_sav.get("repoMap"):
             _repo_map = build_repo_map(self.workspace, state_file=STATE_FILE)
@@ -2160,11 +2387,13 @@ class App:
                    "visibly wrong and where, then either accept and report to Leon or write the "
                    "smallest next task file and run the builder again. If you can open images "
                    "yourself, still open the shots.")
+        ctx_line = format_worker_context(result)
+        ctx_block = ("\n\n" + ctx_line) if ctx_line else ""
         return (
-            "Builder step finished (exit %s \u00b7 session %s \u00b7 %s \u00b7 task %s).\n\n"
+            "Builder step finished (exit %s \u00b7 session %s \u00b7 %s \u00b7 task %s).%s\n\n"
             "Report:\n%s\n\nTrace:\n%s\n\nShots:\n%s%s\n\n"
             "This is the builder's answer to the step you started. If the step is visual, %s"
-            % (result.get("rc"), sid, resumed, result.get("task") or "?",
+            % (result.get("rc"), sid, resumed, result.get("task") or "?", ctx_block,
                report, trace, shot_lines, eyes, ask))
     def start_job(self, brief: str, attachments=None, kind: str = "job",
                   thread_id: str | None = None, builder_terminal: bool = True,
@@ -3853,6 +4082,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"vision": vision_choice() or None})
         if path == "/api/savings":
             return self._json(200, {"savings": savings_choice()})
+        if path == "/api/update/check":
+            refresh = (query.get("refresh") or ["0"])[0] in ("1", "true", "on")
+            return self._json(200, check_for_update(force=refresh))
         if path == "/api/native/skills":
             assert APP
             try:
@@ -4004,6 +4236,25 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 return self._json(400, {"error": str(exc)})
             return self._json(200, {"savings": updated})
+        if path == "/api/update/apply":
+            global _RESTART_REQUESTED
+            if not self._local_guard():
+                return self._json(403, {"error": "local origin required"})
+            self._read_json()
+            res = perform_update()
+            if res.get("restarting"):
+                _RESTART_REQUESTED = True
+            self._json(200, res)
+            if res.get("restarting"):
+                def _stop_for_restart() -> None:
+                    time.sleep(0.7)
+                    try:
+                        if HTTP_SERVER is not None:
+                            HTTP_SERVER.shutdown()
+                    except Exception:
+                        pass
+                threading.Thread(target=_stop_for_restart, daemon=True).start()
+            return
         if path == "/api/new":
             self._read_json()      # drain the body, or the next keep-alive request 501s
             try:
@@ -4162,7 +4413,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> int:
-    global APP
+    global APP, HTTP_SERVER
     ap = argparse.ArgumentParser(description="Orca Harness web harness")
     ap.add_argument("--dir", default=None, help="initial workspace (default: ~/NextJs)")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -4197,6 +4448,7 @@ def main() -> int:
     APP.start()
 
     server = ThreadingHTTPServer((args.host, args.port), Handler)
+    HTTP_SERVER = server
     log(f"Orca Harness on http://{args.host}:{args.port}")
     try:
         server.serve_forever()
@@ -4204,6 +4456,12 @@ def main() -> int:
         pass
     finally:
         server.server_close()
+        HTTP_SERVER = None
+    if _RESTART_REQUESTED:
+        try:
+            spawn_restarted_server(sys.argv[1:])
+        except Exception as exc:
+            log(f"could not restart after update: {exc}")
     return 0
 
 

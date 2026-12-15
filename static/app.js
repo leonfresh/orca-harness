@@ -38,6 +38,8 @@ const els = {
   setLocalNetwork: $("setLocalNetwork"), setLocalSaved: $("setLocalSaved"),
   setVisionList: $("setVisionList"), setVisionSaved: $("setVisionSaved"),
   setBuilderTerminal: $("setBuilderTerminal"),
+  setUpdateMsg: $("setUpdateMsg"), setUpdateBtn: $("setUpdateBtn"),
+  setUpdateLink: $("setUpdateLink"),
   savingsSlider: $("savingsSlider"), savingsCount: $("savingsCount"), savingsMsg: $("savingsMsg"),
   mediaRail: $("mediaRail"), railItems: $("railItems"),
   historyPanel: $("historyPanel"), historyList: $("historyList"),
@@ -3365,6 +3367,96 @@ function openSettings() {
   showVisionChoice();
   detectLocalModels();
   loadSavings();
+  checkForUpdate(false);
+}
+
+// ------------------------------------------------------------------ updates
+let updateInfo = null;
+
+async function checkForUpdate(force = false) {
+  if (!els.setUpdateMsg) return;
+  els.setUpdateMsg.textContent = "Checking GitHub for updates...";
+  els.setUpdateMsg.className = "hint";
+  if (els.setUpdateBtn) els.setUpdateBtn.hidden = true;
+  if (els.setUpdateLink) els.setUpdateLink.hidden = true;
+  try {
+    const res = await fetch("/api/update/check" + (force ? "?refresh=1" : ""), { cache: "no-store" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const info = await res.json();
+    updateInfo = info;
+    const cur = String(info.current || "").replace(/^v/, "");
+    if (info.error) {
+      els.setUpdateMsg.textContent = "Could not check for updates (" + info.error + "). You have v" + cur + ".";
+      return;
+    }
+    if (info.update_available) {
+      const latest = String(info.latest || "").replace(/^v/, "");
+      els.setUpdateMsg.textContent = "New release available: v" + latest + " — you have v" + cur + ".";
+      els.setUpdateMsg.className = "hint text-mint-400";
+      if (els.setUpdateBtn) {
+        els.setUpdateBtn.hidden = false;
+        els.setUpdateBtn.disabled = false;
+        els.setUpdateBtn.textContent = info.portable ? "Update & restart" : "Download release";
+      }
+      if (els.setUpdateLink && info.url) els.setUpdateLink.hidden = false;
+    } else {
+      els.setUpdateMsg.textContent = "You are on the latest version (v" + cur + ").";
+      els.setUpdateMsg.className = "hint";
+    }
+  } catch (err) {
+    els.setUpdateMsg.textContent = "Could not check for updates.";
+  }
+}
+
+function waitForServerRestart() {
+  const started = Date.now();
+  const tick = async () => {
+    if (Date.now() - started > 45000) {
+      els.setUpdateMsg.textContent = "Update installed. Reload the page if the server did not come back.";
+      return;
+    }
+    try {
+      const res = await fetch("/api/state", { cache: "no-store" });
+      if (res.ok) { location.reload(); return; }
+    } catch (_) { /* still restarting */ }
+    setTimeout(tick, 1000);
+  };
+  setTimeout(tick, 1500);
+}
+
+async function applyUpdate() {
+  if (!els.setUpdateBtn || els.setUpdateBtn.disabled) return;
+  if (updateInfo && !updateInfo.portable && updateInfo.url) {
+    window.open(updateInfo.url, "_blank", "noopener");
+    return;
+  }
+  els.setUpdateBtn.disabled = true;
+  els.setUpdateMsg.textContent = "Downloading and installing the update...";
+  els.setUpdateMsg.className = "hint text-mint-400";
+  try {
+    const res = await fetch("/api/update/apply", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    const data = await res.json();
+    if (data.ok && data.restarting) {
+      const ver = String(data.installed || "").replace(/^v/, "");
+      els.setUpdateMsg.textContent = "Updated to v" + ver + ". Restarting the server...";
+      if (els.setUpdateBtn) els.setUpdateBtn.hidden = true;
+      if (els.setUpdateLink) els.setUpdateLink.hidden = true;
+      waitForServerRestart();
+      return;
+    }
+    if (!data.portable && data.url) window.open(data.url, "_blank", "noopener");
+    els.setUpdateMsg.textContent = data.error || "Update failed.";
+    els.setUpdateMsg.className = "hint text-amber-400";
+    els.setUpdateBtn.disabled = false;
+  } catch (err) {
+    els.setUpdateMsg.textContent = "Update failed. Try again or download from GitHub.";
+    els.setUpdateMsg.className = "hint text-amber-400";
+    els.setUpdateBtn.disabled = false;
+  }
 }
 
 function closeSettings() {
@@ -3794,6 +3886,11 @@ if (els.setupNext) els.setupNext.addEventListener("click", setupNextStep);
 if (els.setupBack) els.setupBack.addEventListener("click", setupBackStep);
 if (els.setupSkip) els.setupSkip.addEventListener("click", closeSetupWizard);
 if (els.setupClose) els.setupClose.addEventListener("click", closeSetupWizard);
+if (els.setUpdateBtn) els.setUpdateBtn.addEventListener("click", applyUpdate);
+if (els.setUpdateLink) els.setUpdateLink.addEventListener("click", () => {
+  const url = (updateInfo && updateInfo.url) || "https://github.com/leonfresh/orca-harness/releases/latest";
+  window.open(url, "_blank", "noopener");
+});
 if (els.openSetup) els.openSetup.addEventListener("click", () => { closeSettings(); openSetupWizard(0); });
 
 // ------------------------------------------------------------------ wire

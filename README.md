@@ -149,10 +149,17 @@ work (`builder_run.py`, called through `builder-run.cmd`):
   `.orchestrator/builder.log` in the shape the column understands (`exec` with the
   real command, `succeeded:`/`failed:` plus output, and `codex` narration). The
   terminal is the real process; the column is its live text.
-- **One job = one Worker session.** The first step starts a session; every later
-  step in the same Orchestrator thread is `codex resume <session> ... "task"`. A new
-  Orchestrator thread (or a workspace switch) starts a fresh Worker session. The
-  trace prints `session <id> | resumed` or `new session`.
+- **Worker sessions are not routinely compacted.** The profile keeps only a high
+  `model_auto_compact_token_limit` safety net (85% of the window) instead of a low
+  routine limit that re-compacted the worker every step. Every builder result turn
+  reports `Worker context: used / window · step N` from the rollout's own `token_count`
+  event. The harness starts a **fresh Worker session** when that context passes
+  `ORCH_FRESH_TOKENS` (default 45000), and the Orchestrator can also force one for the
+  next step by writing an empty `.orchestrator/builder-fresh` before `builder-run`. A
+  fresh Worker gets the Orchestrator's stand-alone task brief. Within a session, later
+  steps of the same Orchestrator thread are `codex resume <session> ... "task"`; a new
+  Orchestrator thread (or a workspace switch) also starts fresh. The trace prints
+  `session <id> | resumed` or `new session`.
 - **Watch live** in the Worker header opens a live Windows Terminal tab on
   `builder.log` on demand. Settings → **Worker terminal** turns the visible tab
   off; the step then runs headless and still streams into the right column.
