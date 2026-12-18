@@ -22,6 +22,7 @@ import os
 import queue
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -3977,6 +3978,162 @@ MIMO_SETTINGS = mimo_tts.MiMoSettings()
 APP: App | None = None
 
 
+# ------------------------------------------------------------ GPU render farm
+# The 3090 box (DESKTOP-K2J3L9M, 100.103.49.100) holds the RTX 5080 (ComfyUI on
+# :8188) and the RTX 3090 (bench ComfyUI on :8190). One click makes sure both
+# servers run on the box and both SSH tunnels exist here, so a job never has to
+# wrestle with ssh/tailscale first. SSH is user@100.103.49.100 with the key
+# ~/.ssh/mira_gpu_ed25519 (ssh alias `gpu-3090`); never `leonfresh@`.
+FARM_HOST = "100.103.49.100"
+FARM_USER = "user"
+FARM_KEY = os.path.join(os.path.expanduser("~"), ".ssh", "mira_gpu_ed25519")
+FARM_PORTS = ((8188, "5080"), (8190, "3090"))
+_FARM_LOCK = threading.Lock()
+_FARM_TUNNELS: list = []
+
+
+def _win_creationflags() -> int:
+    return subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+
+
+def _ssh_cmd(remote: str) -> list:
+    return ["ssh", "-i", FARM_KEY, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=8",
+            "%s@%s" % (FARM_USER, FARM_HOST), remote]
+
+
+def _farm_probe(port: int, timeout: float = 4.0) -> dict:
+    """Ask the local tunnel (127.0.0.1:<port>) which GPU its ComfyUI reports."""
+    url = "http://127.0.0.1:%d/system_stats" % port
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        names = [str(d.get("name") or "") for d in (data.get("devices") or [])]
+        return {"up": True, "devices": names}
+    except Exception as exc:
+        return {"up": False, "devices": [], "error": str(exc)[:160]}
+
+
+def farm_status() -> dict:
+    gpus = []
+    for port, label in FARM_PORTS:
+        st = _farm_probe(port)
+        st.update({"port": port, "label": label,
+                   "match": any(label in n for n in st["devices"])})
+        gpus.append(st)
+    return {"ok": all(g["up"] and g["match"] for g in gpus), "gpus": gpus}
+
+
+def _port_open(port: int) -> bool:
+    sock = socket.socket()
+    sock.settimeout(0.8)
+    try:
+        sock.connect(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def _farm_ensure_tunnel(port: int) -> None:
+    if _port_open(port):
+        return
+    proc = subprocess.Popen(
+        ["ssh", "-N", "-L", "%d:127.0.0.1:%d" % (port, port), "-i", FARM_KEY,
+         "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+         "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
+         "%s@%s" % (FARM_USER, FARM_HOST)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=_win_creationflags(), close_fds=True)
+    _FARM_TUNNELS.append(proc)
+
+
+def _farm_ssh_powershell(script: str, timeout: float) -> tuple[bool, str]:
+    """Run one PowerShell snippet on the 3090 box over SSH. Returns (ok, output)."""
+    enc = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    try:
+        out = subprocess.run(
+            _ssh_cmd("powershell -NoProfile -EncodedCommand " + enc),
+            capture_output=True, timeout=timeout, creationflags=_win_creationflags())
+        text = (out.stdout or b"").decode("utf-8", "replace").strip()
+        err = (out.stderr or b"").decode("utf-8", "replace").strip()
+        return out.returncode == 0, (text or err)
+    except subprocess.TimeoutExpired:
+        return False, "timed out after %d s" % int(timeout)
+    except OSError as exc:
+        return False, str(exc)
+
+
+_FARM_START_5080_PS = r"""
+$ErrorActionPreference = 'Continue'
+try {
+  $r = Invoke-WebRequest -Uri 'http://127.0.0.1:8188/system_stats' -TimeoutSec 3 -UseBasicParsing
+  if ($r.StatusCode -eq 200) { 'already-up'; exit 0 }
+} catch {}
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\Users\user\Desktop\commands\_start-comfy-video.ps1'
+exit $LASTEXITCODE
+"""
+
+_FARM_START_3090_PS = r"""
+$ErrorActionPreference = 'Continue'
+try {
+  $r = Invoke-WebRequest -Uri 'http://127.0.0.1:8190/system_stats' -TimeoutSec 3 -UseBasicParsing
+  if ($r.StatusCode -eq 200) { 'already-up'; exit 0 }
+} catch {}
+$c = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+  CommandLine = 'cmd.exe /c C:\mira-scratch\bench\run-comfy-3090-bench.cmd'
+  CurrentDirectory = 'C:\ComfyUI'
+}
+if ($c.ReturnValue -ne 0) { "create failed ($($c.ReturnValue))"; exit 1 }
+$deadline = (Get-Date).AddSeconds(120)
+while ((Get-Date) -lt $deadline) {
+  Start-Sleep -Seconds 2
+  try {
+    $x = Invoke-WebRequest -Uri 'http://127.0.0.1:8190/system_stats' -TimeoutSec 3 -UseBasicParsing
+    if ($x.StatusCode -eq 200) { 'started'; exit 0 }
+  } catch {}
+}
+'not ready after 120 s'; exit 2
+"""
+
+
+def farm_start() -> dict:
+    """Make sure both ComfyUIs run on the 3090 box and both tunnels exist locally."""
+    with _FARM_LOCK:
+        detail = []
+        alive, msg = False, ""
+        # The box's Wi-Fi/Tailscale has short blips; one retry beats a false "offline".
+        for _attempt in range(3):
+            alive, msg = _farm_ssh_powershell("hostname", 20)
+            if alive:
+                break
+            time.sleep(2)
+        if not alive:
+            return {"ok": False, "error": "3090 box unreachable over SSH: %s" % msg,
+                    "gpus": farm_status()["gpus"]}
+        for port, _label in FARM_PORTS:
+            _farm_ensure_tunnel(port)
+        current = {g["port"]: g for g in farm_status()["gpus"]}
+        if not (current[8188]["up"] and current[8188]["match"]):
+            ok, msg = _farm_ssh_powershell(_FARM_START_5080_PS, 260)
+            lines = msg.splitlines()
+            detail.append("5080: %s" % (lines[-1] if lines else ("ok" if ok else "failed")))
+        if not (current[8190]["up"] and current[8190]["match"]):
+            ok, msg = _farm_ssh_powershell(_FARM_START_3090_PS, 150)
+            lines = msg.splitlines()
+            detail.append("3090: %s" % (lines[-1] if lines else ("ok" if ok else "failed")))
+        # Give the tunnels a moment to forward, then read what really answers.
+        final = {"ok": False, "gpus": []}
+        for _ in range(15):
+            final = farm_status()
+            if final["ok"]:
+                break
+            time.sleep(2)
+        final["detail"] = detail
+        return final
+
+
 # ----------------------------------------------------------------------- server
 class Handler(BaseHTTPRequestHandler):
     server_version = "OrchLab/1.0"
@@ -4199,6 +4356,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"savings": savings_choice()})
         if path == "/api/workflows":
             return self._json(200, workflows_payload())
+        if path == "/api/farm/status":
+            return self._json(200, farm_status())
         if path == "/api/update/check":
             refresh = (query.get("refresh") or ["0"])[0] in ("1", "true", "on")
             return self._json(200, check_for_update(force=refresh))
@@ -4360,6 +4519,9 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 return self._json(400, {"error": str(exc)})
             return self._json(200, payload)
+        if path == "/api/farm/start":
+            self._read_json()      # drain the body, or the next keep-alive request 501s
+            return self._json(200, farm_start())
         if path == "/api/update/apply":
             global _RESTART_REQUESTED
             if not self._local_guard():

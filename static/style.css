@@ -660,7 +660,7 @@ html { color-scheme: dark; }
   .brand { min-width: 0; flex: 1 1 auto; }
   .ws { display: none; }
   .meta { flex: 0 0 auto; }
-  .actions { flex: 1 1 100%; display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+  .actions { flex: 1 1 100%; display: grid; grid-template-columns: repeat(auto-fit, minmax(76px, 1fr)); gap: 6px; }
   .actions button { padding: 7px 4px; font-size: 12px; }
   .pane-tabs { display: flex; }
   .flowbar { display: none !important; }

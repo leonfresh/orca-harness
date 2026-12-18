@@ -6,7 +6,7 @@ const els = {
   workspace: $("workspace"), setWs: $("setWs"), modelChip: $("modelChip"),
   statusPill: $("statusPill"), timer: $("timer"), usage: $("usage"),
   codexToggle: $("codexToggle"), historyToggle: $("historyToggle"),
-  previewToggle: $("previewToggle"),
+  previewToggle: $("previewToggle"), farmBtn: $("farmBtn"),
   orchLog: $("orchLog"), orchEmpty: $("orchEmpty"), brief: $("brief"),
   runBtn: $("runBtn"), stopBtn: $("stopBtn"), composerHint: $("composerHint"),
   composer: $("composer"), attachBtn: $("attachBtn"), attachStrip: $("attachStrip"),
@@ -4092,6 +4092,73 @@ els.composer.addEventListener("drop", (e) => {
   if (files.length) uploadFiles(files);
 });
 
+// ------------------------------------------------------------ GPU farm button
+// One click checks both GPUs and starts whichever ComfyUI is down on the 3090 box
+// (RTX 5080 on :8188, RTX 3090 on :8190), then confirms through the tunnels.
+function setFarmButton(state, gpus, note) {
+  const btn = els.farmBtn;
+  if (!btn) return;
+  btn.disabled = false;
+  btn.classList.toggle("busy", state === "starting");
+  if (state === "starting") {
+    btn.disabled = true;
+    btn.classList.add("busy");
+    btn.textContent = "Starting...";
+    btn.title = "Starting ComfyUI on the RTX 5080 (:8188) and RTX 3090 (:8190) on the 3090 box...";
+    return;
+  }
+  const ready = (gpus || []).filter((g) => g.up && g.match);
+  if (state === "error" && !ready.length) {
+    btn.textContent = "GPU farm";
+    btn.title = (note || "Could not reach the 3090 box over SSH") + "\nclick to try again";
+    return;
+  }
+  if (ready.length === 2) {
+    btn.textContent = "GPU ready";
+    btn.title = "Both GPUs ready: RTX 5080 on :8188, RTX 3090 on :8190";
+    return;
+  }
+  btn.textContent = ready.length ? ("GPU " + ready.length + "/2") : "GPU farm";
+  const rows = (gpus || []).map((g) => {
+    const on = g.up && g.match;
+    const why = g.error ? " (" + String(g.error).slice(0, 60) + ")" : "";
+    return "RTX " + g.label + " (:" + g.port + "): " + (on ? "ready" : (g.up ? "wrong GPU" : "down" + why));
+  });
+  btn.title = (note ? note + "\n" : "") + rows.join("\n") + "\nclick to start both";
+}
+
+async function loadFarmStatus() {
+  const btn = els.farmBtn;
+  if (!btn || btn.disabled) return;
+  try {
+    const res = await fetch("/api/farm/status", { cache: "no-store" });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (btn.disabled) return;
+    setFarmButton(data.ok ? "ready" : "idle", data.gpus);
+  } catch (err) { /* leave the button as it is */ }
+}
+
+async function startFarm() {
+  const btn = els.farmBtn;
+  if (!btn || btn.disabled) return;
+  setFarmButton("starting");
+  try {
+    const res = await fetch("/api/farm/start", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+    });
+    const data = await res.json();
+    if (!res.ok || data.error) {
+      setFarmButton("error", data.gpus, data.error || ("HTTP " + res.status));
+      return;
+    }
+    const note = (data.detail || []).join(" \u00b7 ");
+    setFarmButton(data.ok ? "ready" : "idle", data.gpus, note || "");
+  } catch (err) {
+    setFarmButton("error", [], String(err));
+  }
+}
+
 els.stopBtn.addEventListener("click", stopJob);
 els.settingsToggle.addEventListener("click", () => {
   const open = els.settingsPanel.classList.contains("open");
@@ -4381,6 +4448,9 @@ function applyPaneLayout() {
   }
   showPane(els.paneBuilder.hidden ? "orch" : "worker");
 }
+
+if (els.farmBtn) els.farmBtn.addEventListener("click", startFarm);
+loadFarmStatus();
 
 if (els.paneTabDirector) {
   els.paneTabDirector.addEventListener("click", () => showPane("orch"));
