@@ -7,10 +7,13 @@ owner: leonf
 
 Use this workflow whenever the brief asks for an AI-generated video clip, shot or short film.
 
+**H3 vs LTX (19 Dec 2026):** H3 is at its best on talking close-ups and faces. Its weak spots are ships / vehicles, wide establishing shots, and readable numbers or lettering (hull registrations, dial scales, signs). For those shots use the **LTX-2.5** workflow (`ltx-video-720p`, 10 s 1280x704 with native audio, 70-110 s per clip per card): LTX rendered a trawler with a crisp, stable `LH 204` hull number and a legible `TUNING` radio dial. A film can mix the two (LTX for ships / wides / lettering, H3 for speaking close-ups) with a matching look in the prompt.
+
 **Recipe**
 - MiniMax H3 Ref2VA int8 ConvRot + DWD UltraFrame adapter (`DWD_Ultraframe.safetensors`), DWD mode **2+1 Fast (3 steps)**, resolution preset **RTX 3090 / 24GB Fast 720p (1280x704 <- 640x352)**, 124 frames = 5.17 s at 24 fps (`snap_valid_frames` on; other lengths: 73 = 3.0 s, 192 = 8.0 s, 243 = 10.1 s).
 - Render every shot at 720p; upscale accepted shots to 1080p afterwards (RealESRGAN x2, then downscale to 1920x1080; ffmpeg lanczos only when speed matters). Render native 1080p only for a hero shot whose upscale looks soft: preset "RTX 3090 / 24GB Landscape 1080p", about 82 s on the 5080 and 99 s on the 3090 per clip.
 - Two clips at once, one per card: the RTX 5080 ComfyUI at `http://127.0.0.1:8188` and the RTX 3090 ComfyUI at `http://127.0.0.1:8190` (a second ComfyUI instance on the same box; if 8190 does not answer, the Worker starts it on the 3090 box with `C:\mira-scratch\bench\run-comfy-3090-bench.cmd` and brings the tunnel up). Warm timing when both run together: about 35 s (5080) and 41 s (3090) per 5.17 s 720p clip.
+- The 5080 `:8188` may be running the LTX-ready profile (`Mira-5080-comfy`: `--vram-headroom 0.75 --fast-disk --fast fp16_accumulation`); H3 DWD runs on it fine (47 s for a 2+1 Fast 720p clip cold right after a model swap). The 3090 `:8190` is the bench instance (`C:\mira-scratch\bench\run-comfy-3090-bench.cmd`).
 - No other GPU work on the 3090 box while rendering (never start HyperQwen there); the Worker is Qwen4 on the 3080 box. A new prompt costs about 10-15 s extra to load the 15 GB text encoder, so batch the shots into one script run.
 
 **How the Worker runs a batch**
