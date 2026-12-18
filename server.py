@@ -3990,6 +3990,7 @@ FARM_KEY = os.path.join(os.path.expanduser("~"), ".ssh", "mira_gpu_ed25519")
 FARM_PORTS = ((8188, "5080"), (8190, "3090"))
 _FARM_LOCK = threading.Lock()
 _FARM_TUNNELS: list = []
+_FARM_STATE = {"starting": False}
 
 
 def _win_creationflags() -> int:
@@ -4022,6 +4023,20 @@ def farm_status() -> dict:
                    "match": any(label in n for n in st["devices"])})
         gpus.append(st)
     return {"ok": all(g["up"] and g["match"] for g in gpus), "gpus": gpus}
+
+
+def farm_enabled() -> bool:
+    """Settings > GPU farm: start both ComfyUIs (and their tunnels) on launch."""
+    st = state_load()
+    farm = st.get("farm") if isinstance(st.get("farm"), dict) else {}
+    return bool(farm.get("enabled"))
+
+
+def farm_payload() -> dict:
+    out = farm_status()
+    out["enabled"] = farm_enabled()
+    out["starting"] = bool(_FARM_STATE.get("starting"))
+    return out
 
 
 def _port_open(port: int) -> bool:
@@ -4132,6 +4147,37 @@ def farm_start() -> dict:
             time.sleep(2)
         final["detail"] = detail
         return final
+
+
+def farm_start_async() -> None:
+    """Run farm_start in the background (the settings toggle and startup use it)."""
+    if _FARM_STATE.get("starting"):
+        return
+    _FARM_STATE["starting"] = True
+
+    def _work() -> None:
+        try:
+            res = farm_start()
+            log("farm: ok=%s %s" % (res.get("ok"),
+                " ".join(res.get("detail") or []) or res.get("error") or ""))
+        except Exception as exc:
+            log("farm start failed: %s" % exc)
+        finally:
+            _FARM_STATE["starting"] = False
+
+    threading.Thread(target=_work, daemon=True).start()
+
+
+def farm_setting_save(enabled: bool) -> dict:
+    """Settings > GPU farm: persist the toggle and load both GPUs when switched on."""
+    st = state_load()
+    farm = st.get("farm") if isinstance(st.get("farm"), dict) else {}
+    farm["enabled"] = bool(enabled)
+    st["farm"] = farm
+    state_save(st)
+    if enabled:
+        farm_start_async()
+    return farm_payload()
 
 
 # ----------------------------------------------------------------------- server
@@ -4357,7 +4403,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/workflows":
             return self._json(200, workflows_payload())
         if path == "/api/farm/status":
-            return self._json(200, farm_status())
+            return self._json(200, farm_payload())
         if path == "/api/update/check":
             refresh = (query.get("refresh") or ["0"])[0] in ("1", "true", "on")
             return self._json(200, check_for_update(force=refresh))
@@ -4522,6 +4568,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/farm/start":
             self._read_json()      # drain the body, or the next keep-alive request 501s
             return self._json(200, farm_start())
+        if path == "/api/farm/setting":
+            data = self._read_json()
+            return self._json(200, farm_setting_save(bool(data.get("enabled"))))
         if path == "/api/update/apply":
             global _RESTART_REQUESTED
             if not self._local_guard():
@@ -4732,6 +4781,8 @@ def main() -> int:
               args.context_window, args.metrics_url, args.profile_file,
               args.model_provider)
     APP.start()
+    if farm_enabled():
+        farm_start_async()
 
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     HTTP_SERVER = server

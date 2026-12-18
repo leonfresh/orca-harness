@@ -6,7 +6,7 @@ const els = {
   workspace: $("workspace"), setWs: $("setWs"), modelChip: $("modelChip"),
   statusPill: $("statusPill"), timer: $("timer"), usage: $("usage"),
   codexToggle: $("codexToggle"), historyToggle: $("historyToggle"),
-  previewToggle: $("previewToggle"), farmBtn: $("farmBtn"),
+  previewToggle: $("previewToggle"),
   orchLog: $("orchLog"), orchEmpty: $("orchEmpty"), brief: $("brief"),
   runBtn: $("runBtn"), stopBtn: $("stopBtn"), composerHint: $("composerHint"),
   composer: $("composer"), attachBtn: $("attachBtn"), attachStrip: $("attachStrip"),
@@ -40,6 +40,7 @@ const els = {
   setLocalNetwork: $("setLocalNetwork"), setLocalSaved: $("setLocalSaved"),
   setVisionList: $("setVisionList"), setVisionSaved: $("setVisionSaved"),
   setBuilderTerminal: $("setBuilderTerminal"),
+  setFarm: $("setFarm"), setFarmStart: $("setFarmStart"), setFarmMsg: $("setFarmMsg"),
   setUpdateMsg: $("setUpdateMsg"), setUpdateBtn: $("setUpdateBtn"),
   setUpdateLink: $("setUpdateLink"),
   savingsSlider: $("savingsSlider"), savingsCount: $("savingsCount"), savingsMsg: $("savingsMsg"),
@@ -3436,6 +3437,8 @@ function openSettings() {
   showVisionChoice();
   detectLocalModels();
   loadSavings();
+  loadFarmStatus();
+  scheduleFarmPoll(true);
   checkForUpdate(false);
 }
 
@@ -3530,6 +3533,7 @@ async function applyUpdate() {
 
 function closeSettings() {
   els.settingsPanel.classList.remove("open");
+  scheduleFarmPoll(false);
 }
 
 // ------------------------------------------------------------------ setup wizard
@@ -4092,71 +4096,92 @@ els.composer.addEventListener("drop", (e) => {
   if (files.length) uploadFiles(files);
 });
 
-// ------------------------------------------------------------ GPU farm button
-// One click checks both GPUs and starts whichever ComfyUI is down on the 3090 box
-// (RTX 5080 on :8188, RTX 3090 on :8190), then confirms through the tunnels.
-function setFarmButton(state, gpus, note) {
-  const btn = els.farmBtn;
-  if (!btn) return;
-  btn.disabled = false;
-  btn.classList.toggle("busy", state === "starting");
-  if (state === "starting") {
-    btn.disabled = true;
-    btn.classList.add("busy");
-    btn.textContent = "Starting...";
-    btn.title = "Starting ComfyUI on the RTX 5080 (:8188) and RTX 3090 (:8190) on the 3090 box...";
+// ------------------------------------------------------------ GPU farm setting
+// Settings > GPU farm: loads ComfyUI on both GPUs of the 3090 box (RTX 5080 on
+// :8188, RTX 3090 on :8190) and keeps both SSH tunnels open. The toggle lives in
+// state.json; while it is on the server also loads the farm when it starts.
+let farmPollTimer = null;
+
+function setFarmMsg(text) {
+  if (els.setFarmMsg) els.setFarmMsg.textContent = text || "";
+}
+
+function scheduleFarmPoll(on) {
+  if (farmPollTimer) { clearInterval(farmPollTimer); farmPollTimer = null; }
+  if (on) farmPollTimer = setInterval(loadFarmStatus, 3000);
+}
+
+function renderFarm(data) {
+  if (els.setFarm) els.setFarm.checked = !!(data && data.enabled);
+  const starting = !!(data && data.starting);
+  if (els.setFarmStart) {
+    els.setFarmStart.disabled = starting;
+    els.setFarmStart.textContent = starting ? "starting..." : "start now";
+  }
+  if (starting) {
+    setFarmMsg("Starting ComfyUI on the RTX 5080 (:8188) and RTX 3090 (:8190)...");
+    scheduleFarmPoll(true);
     return;
   }
-  const ready = (gpus || []).filter((g) => g.up && g.match);
-  if (state === "error" && !ready.length) {
-    btn.textContent = "GPU farm";
-    btn.title = (note || "Could not reach the 3090 box over SSH") + "\nclick to try again";
-    return;
-  }
-  if (ready.length === 2) {
-    btn.textContent = "GPU ready";
-    btn.title = "Both GPUs ready: RTX 5080 on :8188, RTX 3090 on :8190";
-    return;
-  }
-  btn.textContent = ready.length ? ("GPU " + ready.length + "/2") : "GPU farm";
-  const rows = (gpus || []).map((g) => {
+  const gpus = (data && data.gpus) || [];
+  const rows = gpus.map((g) => {
     const on = g.up && g.match;
     const why = g.error ? " (" + String(g.error).slice(0, 60) + ")" : "";
     return "RTX " + g.label + " (:" + g.port + "): " + (on ? "ready" : (g.up ? "wrong GPU" : "down" + why));
   });
-  btn.title = (note ? note + "\n" : "") + rows.join("\n") + "\nclick to start both";
+  let msg = rows.join("  \u00b7  ");
+  if (data && data.error) msg = (msg ? msg + "  \u2014  " : "") + data.error;
+  setFarmMsg(msg || "Click start now to check both GPUs.");
 }
 
 async function loadFarmStatus() {
-  const btn = els.farmBtn;
-  if (!btn || btn.disabled) return;
+  if (!els.setFarm) return;
   try {
     const res = await fetch("/api/farm/status", { cache: "no-store" });
     if (!res.ok) return;
     const data = await res.json();
-    if (btn.disabled) return;
-    setFarmButton(data.ok ? "ready" : "idle", data.gpus);
-  } catch (err) { /* leave the button as it is */ }
+    renderFarm(data);
+    if (!data.starting && !els.settingsPanel.classList.contains("open")) scheduleFarmPoll(false);
+  } catch (err) { /* leave the text as it is */ }
 }
 
-async function startFarm() {
-  const btn = els.farmBtn;
-  if (!btn || btn.disabled) return;
-  setFarmButton("starting");
+async function saveFarmSetting() {
+  const enabled = !!(els.setFarm && els.setFarm.checked);
+  setFarmMsg(enabled ? "Starting..." : "");
+  try {
+    const res = await fetch("/api/farm/setting", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled }),
+    });
+    const data = await res.json();
+    if (!res.ok || data.error) { setFarmMsg(data.error || ("HTTP " + res.status)); return; }
+    renderFarm(data);
+    if (enabled) scheduleFarmPoll(true);
+  } catch (err) {
+    setFarmMsg(String(err));
+  }
+}
+
+async function startFarmNow() {
+  if (!els.setFarmStart || els.setFarmStart.disabled) return;
+  els.setFarmStart.disabled = true;
+  els.setFarmStart.textContent = "starting...";
+  setFarmMsg("Starting ComfyUI on the RTX 5080 (:8188) and RTX 3090 (:8190)...");
+  scheduleFarmPoll(true);
   try {
     const res = await fetch("/api/farm/start", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
     });
     const data = await res.json();
-    if (!res.ok || data.error) {
-      setFarmButton("error", data.gpus, data.error || ("HTTP " + res.status));
-      return;
+    if (!res.ok || data.error) setFarmMsg(data.error || ("HTTP " + res.status));
+    else {
+      const note = (data.detail || []).join(" \u00b7 ");
+      if (note) addLine("raw", "GPU farm \u2192 " + note);
     }
-    const note = (data.detail || []).join(" \u00b7 ");
-    setFarmButton(data.ok ? "ready" : "idle", data.gpus, note || "");
   } catch (err) {
-    setFarmButton("error", [], String(err));
+    setFarmMsg(String(err));
   }
+  await loadFarmStatus();
 }
 
 els.stopBtn.addEventListener("click", stopJob);
@@ -4449,7 +4474,8 @@ function applyPaneLayout() {
   showPane(els.paneBuilder.hidden ? "orch" : "worker");
 }
 
-if (els.farmBtn) els.farmBtn.addEventListener("click", startFarm);
+if (els.setFarm) els.setFarm.addEventListener("change", saveFarmSetting);
+if (els.setFarmStart) els.setFarmStart.addEventListener("click", startFarmNow);
 loadFarmStatus();
 
 if (els.paneTabDirector) {

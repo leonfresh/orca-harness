@@ -73,12 +73,14 @@ A two-column web harness for the Astra 6.3 Orchestrator and Qwen 4 Worker workfl
 - **Preview (side pane):** the newest HTML file is served and shown; it opens by
   itself when a page is created during a run and reloads when the file changes.
   Images from the run appear in a thumbnail rail.
-- **GPU farm button (top bar):** one click checks the 3090 box over SSH and starts
-  whichever ComfyUI is down — RTX 5080 on box `:8188`, RTX 3090 (bench) on box
-  `:8190` — then makes sure both SSH tunnels exist here (`127.0.0.1:8188`,
-  `127.0.0.1:8190`) and shows `GPU farm ready` / `n/2` with a hover tooltip. SSH is
-  `user@100.103.49.100` with `~/.ssh/mira_gpu_ed25519` (`ssh gpu-3090`), never
-  `leonfresh@`. The 3080 box (`ssh gpu`, 100.127.0.15) is a different machine.
+- **GPU farm (Settings > GPU farm):** a toggle, kept in `state.json`. Switching it on
+  loads ComfyUI on both GPUs of the 3090 box over SSH — RTX 5080 on box `:8188`,
+  RTX 3090 (bench) on box `:8190` — and makes sure both SSH tunnels exist here
+  (`127.0.0.1:8188`, `127.0.0.1:8190`); while it is on, the server also loads them
+  when Orca Harness starts. The section shows each GPU (`ready` / `down` / `wrong
+  GPU`) and has a `start now` button. SSH is `user@100.103.49.100` with
+  `~/.ssh/mira_gpu_ed25519` (`ssh gpu-3090`), never `leonfresh@`. The 3080 box
+  (`ssh gpu`, 100.127.0.15) is a different machine.
 - **Codex panel:** native sessions, skills, MCP tools and models — list, read,
   resume, toggle, call, save.
 - No runtime build step or Node dependencies; the compiled Tailwind CSS is served with the app.
@@ -280,7 +282,8 @@ Slash commands in the composer: `/status /sessions /skills /mcp /models /compact
 | `GET /api/jobs`, `GET /api/jobs/<id>` | harness run history |
 | `GET /api/workflows` | visible workflows + active id |
 | `POST /api/workflows` | `{"id":"<id>"}` select a workflow (empty = Standard) |
-| `GET /api/farm/status` | which ComfyUI GPUs answer on `127.0.0.1:8188` / `:8190` |
+| `GET /api/farm/status` | which ComfyUI GPUs answer on `127.0.0.1:8188` / `:8190`, plus `enabled` / `starting` |
+| `POST /api/farm/setting` | `{"enabled":true}` toggles Settings > GPU farm and loads both GPUs when on |
 | `POST /api/farm/start` | start both ComfyUIs on the 3090 box + both SSH tunnels |
 | `GET /ws/<path>` | workspace files (dotfiles/secrets blocked) |
 

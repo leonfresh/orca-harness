@@ -35,7 +35,6 @@
     <button id="codexToggle" class="ghost" title="Native sessions, skills, tools and models" aria-label="Open Codex panel">Codex</button>
     <button id="historyToggle" class="ghost" title="Past jobs and their transcripts" aria-label="Open job history">History</button>
     <button id="previewToggle" class="ghost" title="Show or hide the preview pane" aria-label="Toggle preview pane" aria-pressed="false">Preview</button>
-    <button id="farmBtn" class="ghost" title="Start ComfyUI on both GPUs on the 3090 box (RTX 5080 :8188, RTX 3090 :8190)" aria-label="Start ComfyUI on both GPUs">GPU farm</button>
     <button id="settingsToggle" class="ghost" title="Orchestrator model, appearance and local Worker" aria-label="Open settings">Settings</button>
   </div>
 </header>
@@ -355,6 +354,20 @@
         <span class="savings-label text-xs text-slate-200">Worker terminal</span>
         <span class="savings-desc text-[10px] text-slate-500">Run Worker in its own terminal tab</span>
       </label>
+    </section>
+    <section class="set-sec">
+      <h4>GPU farm</h4>
+      <p class="hint">Load ComfyUI on both GPUs of the 3090 box — RTX 5080 on <code>:8188</code> and RTX 3090 on <code>:8190</code> — and keep both SSH tunnels open. Switching this on loads them now; while it is on they also load when Orca Harness starts. The 3080 box is a different machine.</p>
+      <label class="savings-switch flex items-center gap-2.5 cursor-pointer">
+        <input type="checkbox" id="setFarm" aria-label="Load ComfyUI on both GPUs">
+        <span class="switch-track"><span class="switch-thumb"></span></span>
+        <span class="savings-label text-xs text-slate-200">Load ComfyUI on both GPUs</span>
+        <span class="savings-desc text-[10px] text-slate-500">RTX 5080 :8188 + RTX 3090 :8190</span>
+      </label>
+      <div class="set-row">
+        <button id="setFarmStart" class="ghost small" type="button">start now</button>
+        <p class="hint" id="setFarmMsg"></p>
+      </div>
     </section>
     <section class="set-sec">
       <h4>Local Worker model</h4>
