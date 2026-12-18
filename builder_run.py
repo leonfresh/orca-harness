@@ -39,7 +39,7 @@ import subprocess
 import sys
 import time
 import urllib.request
-from collections import Counter
+from collections import Counter, deque
 
 ORCH = ".orchestrator"
 ORCH_ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -71,6 +71,21 @@ COMPACT_SAFETY_FRACTION = 0.85
 STATUS = re.compile(r"unsupported call|Invalid base64|Process exited with code [1-9]|"
                     r"exit code [1-9]\b|Traceback \(most recent call last\)|HTTP [45]\d\d|"
                     r"not recognized as the name of a cmdlet", re.I)
+
+# Live loop guard (2026-12-16): on task-72185 the worker retried one failing patch 160
+# times because its argument quoting was wrong. Steer it out as soon as a call repeats.
+# 2026-12-18: task-72248 alternated two search commands ~400 times, one exiting 0 and
+# one exiting 1, so the failed-call-only counter reset on every other call and never
+# fired. The guard now counts identical calls with the same output, success included.
+# 2026-12-18 10:45: task-72256 reran the same failing check 15 times with a write_file
+# between runs, so every edit reset the history; LOOP_GUARD_STUCK counts failures of
+# the same command across edits and only resets when that command succeeds.
+LOOP_GUARD_ON = (os.environ.get("ORCH_LOOP_GUARD") or "1").strip().lower() not in ("0", "off", "false", "no")
+LOOP_GUARD_REPEAT = int(os.environ.get("ORCH_LOOP_REPEAT") or 3)
+LOOP_GUARD_STREAK = int(os.environ.get("ORCH_LOOP_STREAK") or 12)
+LOOP_GUARD_COOLDOWN = float(os.environ.get("ORCH_LOOP_COOLDOWN") or 20.0)
+LOOP_GUARD_WINDOW = int(os.environ.get("ORCH_LOOP_WINDOW") or 8)
+LOOP_GUARD_STUCK = int(os.environ.get("ORCH_LOOP_STUCK") or 6)
 
 
 # --------------------------------------------------------------------- helpers
@@ -839,6 +854,229 @@ def _append(log: str, text: str) -> None:
         pass
 
 
+def _output_hash(text: str) -> str:
+    """Hash a tool output after dropping the volatile wrapper lines (Chunk ID, Wall time,
+    Original token count) and per-test timings, so the same command returning the same
+    answer always matches even across runs (task-72248)."""
+    keep = []
+    for line in str(text or "").splitlines():
+        s = line.strip()
+        if s.startswith(("Chunk ID:", "Wall time:", "Original token count:")):
+            continue
+        keep.append(re.sub(r"\[\s*\d+(?:\.\d+)?\s*(?:ms|s|\u00b5s|ns)\s*\]", "[time]", line))
+    return hashlib.sha1("\n".join(keep).encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def _is_mutation_call(name: str) -> bool:
+    """A tool call that changes files clears the loop history. write_stdin does not."""
+    n = (name or "").lower()
+    if n in ("write_stdin", "write_stdin_output"):
+        return False
+    return any(part in n for part in ("write", "patch", "edit"))
+
+
+class LoopGuard:
+    """Steer the local builder out of a retry loop while it is still running.
+
+    Three loop shapes are caught:
+      * the same tool call returning the same result LOOP_GUARD_REPEAT times inside a
+        sliding window of LOOP_GUARD_WINDOW completed calls since the last successful
+        write_file (success included: task-72248 alternated a failing search and a
+        passing search ~400 times, and counting only failures let the passing call
+        reset it);
+      * the same command failing LOOP_GUARD_STUCK times in a row even when write_file
+        edits happen between the runs (task-72256 reran one check 15 times with an edit
+        before each run, so the window reset every time);
+      * LOOP_GUARD_STREAK failed calls in a row.
+    A successful write_file/apply_patch clears the window so the normal edit -> run
+    test -> fix cycle is not flagged, and a command still running ("Process running
+    with session ID") is not counted as a returned call."""
+
+    def __init__(self, repeat: int | None = None, streak: int | None = None,
+                 cooldown: float | None = None, window: int | None = None,
+                 stuck: int | None = None):
+        self.repeat = LOOP_GUARD_REPEAT if repeat is None else repeat
+        self.streak_limit = LOOP_GUARD_STREAK if streak is None else streak
+        self.cooldown = LOOP_GUARD_COOLDOWN if cooldown is None else cooldown
+        self.window = LOOP_GUARD_WINDOW if window is None else max(int(window), 1)
+        self.stuck_limit = LOOP_GUARD_STUCK if stuck is None else max(int(stuck), 1)
+        self.pending = {}
+        self.history = deque(maxlen=self.window)
+        self.loop_seen = Counter()
+        self.fail_counts = Counter()
+        self.stuck_fails = Counter()
+        self.stuck_fired = {}
+        self.streak = 0
+        self.fired = {}
+        self.streak_fired = False
+        self.last_fire = -1e9
+
+    def _reset(self):
+        self.history.clear()
+        self.loop_seen.clear()
+        self.fail_counts.clear()
+        self.streak = 0
+        self.fired.clear()
+        self.streak_fired = False
+
+    def feed(self, payload: dict):
+        kind = payload.get("type")
+        if kind == "function_call":
+            cid = payload.get("call_id")
+            if cid:
+                self.pending[cid] = (str(payload.get("name") or "?"),
+                                     str(payload.get("arguments") or ""))
+            return None
+        if kind != "function_call_output":
+            return None
+        cid = payload.get("call_id")
+        name, args = self.pending.pop(cid, ("?", "")) if cid else ("?", "")
+        out = str(payload.get("output") or "")
+        # Polling a command that is still running is normal, not a returned call.
+        if "Process running with session ID" in out[:300]:
+            return None
+        head = " ".join(out.split())[:220]
+        failed = bool(STATUS.search(head))
+        if _is_mutation_call(name) and not failed:
+            self._reset()
+            return None
+        key = (name, args)
+        h = _output_hash(out)
+        sig = (key, h)
+        self.history.append((key, h, failed))
+        self.loop_seen[sig] += 1
+        if failed:
+            self.streak += 1
+            self.fail_counts[key] += 1
+            self.stuck_fails[key] += 1
+        else:
+            self.streak = 0
+            self.streak_fired = False
+            self.stuck_fails.pop(key, None)
+            self.stuck_fired.pop(("stuck", key), None)
+        same = sum(1 for k, hh, _f in self.history if k == key and hh == h)
+        hit = None
+        if same >= self.repeat:
+            hit = ("repeat" if failed else "loop", same, name)
+        elif failed and self.stuck_fails[key] >= self.stuck_limit:
+            hit = ("stuck", self.stuck_fails[key], name)
+        elif self.streak >= self.streak_limit and not self.streak_fired:
+            hit = ("streak", self.streak, name)
+        if not hit:
+            return None
+        now = time.monotonic()
+        if now - self.last_fire < self.cooldown:
+            return None
+        if hit[0] == "streak":
+            self.streak_fired = True
+            self.last_fire = now
+            text = ("Loop guard: the last %d tool calls all failed. Stop, read the actual error, "
+                    "change method, or stop and report the blocker." % self.streak)
+        elif hit[0] == "stuck":
+            loop_id = ("stuck", key)
+            total = self.stuck_fails[key]
+            prev = self.stuck_fired.get(loop_id)
+            if prev is not None and (total < prev[0] + self.repeat
+                                     or now - prev[1] < self.cooldown):
+                return None
+            self.stuck_fired[loop_id] = (total, now)
+            self.last_fire = now
+            text = ("Loop guard: this exact %s call has now failed %d times in a row, even with "
+                    "edits in between. Stop repeating it - read the latest error, change "
+                    "approach, or stop and report the blocker to the director." % (name, hit[1]))
+        else:
+            loop_id = (hit[0], key)
+            total = self.loop_seen[sig]
+            prev = self.fired.get(loop_id)
+            if prev is not None and (total < prev[0] + self.repeat
+                                     or now - prev[1] < self.cooldown):
+                return None
+            self.fired[loop_id] = (total, now)
+            self.last_fire = now
+            if hit[0] == "repeat":
+                text = ("Loop guard: this exact %s call has already failed %d times with the "
+                        "same result and nothing changed in between. Stop retrying it - "
+                        "change method (write_file or run_python) or stop and report the "
+                        "blocker." % (name, hit[1]))
+            else:
+                text = ("Loop guard: this exact %s call has now run %d times and returned the "
+                        "same result every time (success included). Stop repeating it - read "
+                        "the output you already have, change method (write_file or run_python), "
+                        "or stop and report the blocker." % (name, hit[1]))
+        return {"kind": hit[0], "count": hit[1], "tool": name, "text": text}
+
+
+def _steer_into_tab(pid: int, text: str, workdir: str) -> int:
+    """Type text into the live tab's console from a throw-away helper process.
+
+    inject_console_text calls FreeConsole/AttachConsole, which detaches THIS process
+    from its own console. The watcher's stdout is the tab console, so calling it
+    in-process made the next print() fail (invalid handle) and killed the watcher
+    right after the first live steer (2026-12-18, job 080258). The child process
+    does the console dance and the watcher keeps its console."""
+    steer_file = os.path.join(orch_dir(workdir), "loop-guard-steer.txt")
+    try:
+        with open(steer_file, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        proc = subprocess.run(
+            [sys.executable, os.path.abspath(__file__), "--steer", str(pid), steer_file],
+            capture_output=True, timeout=15)
+        try:
+            data = json.loads(proc.stdout.decode("utf-8", "replace") or "{}")
+        except ValueError:
+            data = {}
+        return int(data.get("chars") or 0) if data.get("ok") else 0
+    except Exception:
+        return 0
+    finally:
+        try:
+            os.remove(steer_file)
+        except OSError:
+            pass
+
+
+def _fire_loop_guard(workdir: str, log: str, hit: dict) -> bool:
+    """Type a loop-guard steer into the live Worker tab and show it in builder.log."""
+    text = "".join(ch for ch in str(hit.get("text") or "")
+                   if 32 <= ord(ch) <= 0xD7FF or 0xE000 <= ord(ch) <= 0xFFFF)
+    if not text:
+        return False
+    pid = 0
+    try:
+        pid = int(read_json(tab_active(workdir)).get("pid") or 0)
+    except (OSError, ValueError, TypeError):
+        pid = 0
+    written = 0
+    if pid and pid_alive(pid):
+        written = _steer_into_tab(pid, text, workdir)
+    try:
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write("\nsteer\n%s\n" % text)
+    except OSError:
+        pass
+    try:
+        path = os.path.join(orch_dir(workdir), "loop-guard.json")
+        prev = read_json(path)
+        entry = {"at": round(time.time(), 3), "kind": hit.get("kind"),
+                 "count": hit.get("count"), "tool": hit.get("tool"), "pid": pid,
+                 "injected": bool(written), "chars": written}
+        hits = prev.get("hits") if isinstance(prev.get("hits"), list) else []
+        hits.append(entry)
+        record = dict(entry)
+        record["total"] = int(prev.get("total") or 0) + 1
+        record["hits"] = hits[-50:]
+        write_json(path, record)
+    except OSError:
+        pass
+    try:
+        print("[builder] loop guard (%s x%s on %s): %s" %
+              (hit.get("kind"), hit.get("count"), hit.get("tool"),
+               "steered" if written else "console inject failed"), flush=True)
+    except OSError:
+        pass
+    return bool(written)
+
+
 def watch_loop(workdir: str, task: str, resume: str, since: float) -> int:
     report = os.path.join(orch_dir(workdir), "builder-report.md")
     log = os.path.join(orch_dir(workdir), "builder.log")
@@ -865,6 +1103,7 @@ def watch_loop(workdir: str, task: str, resume: str, since: float) -> int:
     pending = b""
     last_message = ""
     deadline = time.time() + RUN_CAP
+    guard = LoopGuard() if LOOP_GUARD_ON else None
     while time.time() < deadline:
         if rollout is None:
             rollout = find_rollout(root, since, workdir, resume)
@@ -883,6 +1122,7 @@ def watch_loop(workdir: str, task: str, resume: str, since: float) -> int:
             lines = pending.split(b"\n")
             pending = lines.pop() if lines else b""
             rendered = []
+            guard_hits = []
             for raw in lines:
                 try:
                     rec = json.loads(raw.decode("utf-8", "replace"))
@@ -891,6 +1131,15 @@ def watch_loop(workdir: str, task: str, resume: str, since: float) -> int:
                 text = render_event(rec)
                 if text:
                     rendered.append(text)
+                if guard:
+                    payload = rec.get("payload")
+                    if isinstance(payload, dict):
+                        try:
+                            hit = guard.feed(payload)
+                        except Exception:
+                            hit = None
+                        if hit:
+                            guard_hits.append(hit)
                 payload = rec.get("payload") or {}
                 if isinstance(payload, dict) and payload.get("type") == "task_complete":
                     if (payload.get("completed_at") or 0) >= since - 5:
@@ -915,6 +1164,8 @@ def watch_loop(workdir: str, task: str, resume: str, since: float) -> int:
                         return 0
             if rendered:
                 _append(log, "".join(rendered))
+            for hit in guard_hits:
+                _fire_loop_guard(workdir, log, hit)
         if os.path.exists(done_path(workdir)):
             finish_watch(workdir, task, resume, rollout, last_message, 0, since, trace_scope)
             return 0
@@ -975,12 +1226,22 @@ def finish_watch(workdir: str, task: str, resume: str, rollout: str | None,
                     ("screenshot", "visual", "canvas", "render"))
     _final_shots = dedup_shots_for_director(
         _raw_shots, required_visual=_required) if _sav.get("selectiveShots") else _raw_shots
+    _guard = read_json(os.path.join(orch_dir(workdir), "loop-guard.json"))
+    _trace = trace_text(trace_rollout, resume, savings=_sav,
+                        since=scope_since, offset=scoped_offset,
+                        identity=scope_identity, loop_guard=_guard)
+    _contradictions = _pass_claim_contradictions(message, task, _trace, _final_shots, _guard)
+    if _contradictions:
+        _trace = ("!!! HARNESS CHECK: the report claims PASS but the evidence contradicts it: %s. "
+                  "Do NOT accept this PASS - the step is unverified until a passing check exists."
+                  % "; ".join(_contradictions)) + "\n" + _trace
+        if "VERDICT: THRASHED" not in _trace.upper():
+            _trace += "\nverdict: THRASHED - the report's PASS is contradicted by the evidence"
     write_json(result_path(workdir), {
         "rc": rc,
         "report": message,
-        "trace": trace_text(trace_rollout, resume, savings=_sav,
-                         since=scope_since, offset=scoped_offset,
-                         identity=scope_identity),
+        "trace": _trace,
+        "contradictions": _contradictions,
         "shots": _final_shots,
         "session": sid,
         "resumed": bool(resume),
@@ -993,13 +1254,138 @@ def finish_watch(workdir: str, task: str, resume: str, rollout: str | None,
 
 
 # ------------------------------------------------------------ trace and shots
+def _exit_code(output: str):
+    m = re.search(r"Process exited with code (-?\d+)", str(output or "")[:400])
+    return int(m.group(1)) if m else None
+
+
+def _search_no_match(name: str, args: str, code) -> bool:
+    """A search tool exiting 1 means "no match", not a failed command. Only the last
+    ;-separated segment decides the exit code (Get-Content ...; rg ... exits 1 when rg
+    found nothing)."""
+    if code != 1 or str(name or "") != "exec_command":
+        return False
+    try:
+        cmd = str((json.loads(args) or {}).get("cmd") or "")
+    except (ValueError, TypeError, AttributeError):
+        cmd = str(args or "")
+    segments = [s.strip() for s in cmd.split(";") if s.strip()]
+    if not segments:
+        return False
+    return bool(re.match(r"^(rg|grep|findstr|select-string)\b", segments[-1].lower()))
+
+
+def _error_sample(output: str) -> str:
+    """The useful part of a failed tool output, without the Chunk ID / Wall time wrapper."""
+    body = []
+    for line in str(output or "").splitlines():
+        s = " ".join(line.split())
+        if not s or s.startswith(("Chunk ID:", "Wall time:", "Process exited",
+                                  "Original token count:", "Output:")):
+            continue
+        body.append(s)
+    if not body:
+        return ""
+    marked = [s for s in body
+              if re.search(r"error|fail|exception|traceback|not found|"
+                           r"not recognized|cannot|undefined", s, re.I)]
+    if marked:
+        return marked[-1][:170]
+    if len(body) == 1:
+        return body[0][:170]
+    return (body[0][:80] + " ... " + body[-1][:100])[:200]
+
+
+_CHECK_CMD = re.compile(
+    r"(?:^|[;&|]\s*|\n)\s*(?:&\s*)?[\"']?(?:"
+    r"(?:python[\d.]*|py|uv\s+run)\b(?!\s+-c\b)[^;|&\n]*?(?:check|smoke|test)[\w.-]*\.py\b"
+    r"|node\b[^;|&\n]*?\.(?:test|check|smoke)\.[cm]?[jt]s\b"
+    r"|(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?test\b"
+    r"|(?:vitest|jest|pytest)\b"
+    r"|[^\s;|&]*?tsc(?:\.cmd|\.exe)?[\"']?\s[^;|&\n]*--noEmit\b"
+    r"|playwright\b"
+    r"|vercel(?:\.cmd)?[\"']?\s+(?:deploy|promote)\b"
+    r")",
+    re.I)
+
+_REPORT_PROBLEM = re.compile(
+    r"net::err_|err_internet|err_connection|err_name_not_resolved|err_aborted|"
+    r"blocked by|smoke test failed|smoke failed|tests failed|failed=[1-9]\b|"
+    r"not verified|unverified|timed out|could not connect|unable to reach", re.I)
+
+
+def _is_check_cmd(args: str) -> bool:
+    """True when an exec_command argument looks like running a check/test/deploy."""
+    try:
+        obj = json.loads(args) if isinstance(args, str) else (args or {})
+        cmd = str(obj.get("cmd") or "") if isinstance(obj, dict) else ""
+    except (ValueError, TypeError, AttributeError):
+        cmd = str(args or "")
+    return bool(cmd and _CHECK_CMD.search(cmd))
+
+
+def _task_wants_shots(task: str) -> bool:
+    try:
+        with open(task, "r", encoding="utf-8", errors="replace") as fh:
+            low = fh.read().lower()
+    except OSError:
+        return False
+    return bool(re.search(r"screenshot|\bshots?\b|\.png\b", low))
+
+
+def _report_verdict(message: str) -> str:
+    """'pass', 'fail' or '' from the first verdict line of the Worker's report."""
+    for line in str(message or "").splitlines()[:10]:
+        clean = re.sub(r"[*_`#>]+", "", line).strip()
+        if not clean:
+            continue
+        up = clean.upper()
+        if "NOT YET" in up or up.startswith("PASS/FAIL"):
+            return "fail"
+        if up.startswith("PASS"):
+            return "pass"
+        if up.startswith("FAIL") or up.startswith("BLOCKED"):
+            return "fail"
+    return ""
+
+
+def _pass_claim_contradictions(report: str, task: str, trace: str, shots: list,
+                               loop_guard: dict | None = None) -> list:
+    """Reasons a Worker's PASS report contradicts its own trace or the task's evidence.
+
+    task-72255 reported 'PASS - Frozen Rush deployed to production' while its own
+    browser smoke test had exited 1 three times (net::ERR_INTERNET_DISCONNECTED) and
+    the task's required screenshots were never written (job 095356, 2026-12-18).
+    """
+    if _report_verdict(report) != "pass":
+        return []
+    reasons = []
+    tr = str(trace or "")
+    if "last check/test command FAILED" in tr:
+        reasons.append("its last check/test command failed and no later check passed")
+    if "VERDICT: THRASHED" in tr.upper():
+        reasons.append("the trace verdict is THRASHED")
+    if isinstance(loop_guard, dict) and int(loop_guard.get("total") or 0):
+        reasons.append("the loop guard had to steer %d time(s)" % int(loop_guard.get("total") or 0))
+    if _task_wants_shots(task) and not shots:
+        reasons.append("the task asked for screenshots and none was saved")
+    hit = _REPORT_PROBLEM.search(str(report or ""))
+    if hit:
+        reasons.append("the report itself says %r" % hit.group(0))
+    return reasons
+
+
 def trace_text(rollout: str | None, resume: bool, savings: dict | None = None,
-               since: float = 0, offset: int = 0, identity: tuple | None = None) -> str:
+               since: float = 0, offset: int = 0, identity: tuple | None = None,
+               loop_guard: dict | None = None) -> str:
     if not rollout:
         return "--- builder trace: no rollout file found ---"
     calls = []
-    errors = unsupported = 0
+    pending = {}
+    errors = unsupported = no_match = check_errors = 0
     samples = []
+    check_samples = []
+    last_check_failed = False
     final = ""
     try:
         current_identity = rollout_identity(rollout)
@@ -1037,20 +1423,43 @@ def trace_text(rollout: str | None, resume: bool, savings: dict | None = None,
                 payload = rec.get("payload") or {}
                 kind = payload.get("type")
                 if kind == "function_call":
-                    calls.append((payload.get("name") or "?", str(payload.get("arguments") or "")))
+                    cname = payload.get("name") or "?"
+                    cargs = str(payload.get("arguments") or "")
+                    calls.append((cname, cargs))
+                    cid = payload.get("call_id")
+                    if cid:
+                        pending[cid] = (cname, cargs)
                 elif kind == "function_call_output":
                     output = str(payload.get("output") or "")
+                    cid = payload.get("call_id")
+                    cname, cargs = pending.pop(cid, ("?", "")) if cid else ("?", "")
                     out = " ".join(output.split())[:220]
-                    if "unsupported call" in out:
-                        unsupported += 1
                     body = [l for l in output.splitlines()
                             if l.strip() and not l.strip().startswith(
                                 ("Chunk ID", "Wall time", "Process exited",
                                  "Original token", "Output:"))]
-                    if body and STATUS.search(out):
-                        errors += 1
-                        if len(samples) < 3:
-                            samples.append(out[:130])
+                    code = _exit_code(output)
+                    is_check = cname == "exec_command" and _is_check_cmd(cargs)
+                    if "unsupported call" in out:
+                        unsupported += 1
+                    elif code not in (None, 0) or (code is None and body and STATUS.search(out)):
+                        if _search_no_match(cname, cargs, code):
+                            no_match += 1
+                        else:
+                            errors += 1
+                            sample = _error_sample(output)
+                            if is_check:
+                                check_errors += 1
+                                last_check_failed = True
+                                if sample:
+                                    if sample in check_samples:
+                                        check_samples.remove(sample)
+                                    check_samples.append(sample)
+                                    del check_samples[:-2]
+                            elif sample and sample not in samples and len(samples) < 3:
+                                samples.append(sample)
+                    elif is_check and code == 0:
+                        last_check_failed = False
                 elif kind == "message" and payload.get("role") == "assistant":
                     text = "".join((part.get("text") or "")
                                    for part in (payload.get("content") or [])
@@ -1063,20 +1472,31 @@ def trace_text(rollout: str | None, resume: bool, savings: dict | None = None,
     age = (time.time() - os.path.getmtime(rollout)) / 60.0 if os.path.exists(rollout) else 0
     counts = Counter(name for name, _a in calls)
     repeats = Counter(a for _n, a in calls)
+    loop_fired = int(loop_guard.get("total") or 0) if isinstance(loop_guard, dict) else 0
     lines = ["--- builder trace: %s (%.0f min ago) ---" % (os.path.basename(rollout), age),
              "session %s | %s" % (sid or "?", ("resumed" if resume else "new session")),
-             "tool calls %d | results with errors %d | unsupported calls %d | final message %d chars"
-             % (len(calls), errors, unsupported, len(final)),
+             "tool calls %d | failed calls %d | failed checks %d | no-match searches %d | "
+             "unsupported calls %d | final message %d chars"
+             % (len(calls), errors, check_errors, no_match, unsupported, len(final)),
              "tools: " + (", ".join("%s %d" % (k, v) for k, v in counts.most_common(6)) or "none")]
     for args, count in repeats.most_common(2):
         if count > 1:
             lines.append("repeated %dx: %s" % (count, " ".join(args.split())[:120]))
-    for sample in samples:
+    if loop_fired:
+        lines.append("loop guard: fired %d time(s); last %s x%s on %s (%s)" % (
+            loop_fired, loop_guard.get("kind") or "?", loop_guard.get("count") or "?",
+            loop_guard.get("tool") or "?",
+            "steered" if loop_guard.get("injected") else "console inject failed"))
+    if check_errors:
+        lines.append("check status: %s" % (
+            "the last check/test command FAILED and no later check passed"
+            if last_check_failed else "an earlier check/test failed but a later one passed"))
+    for sample in (check_samples + samples)[:3]:
         lines.append("error: " + sample)
-    if unsupported or errors >= 3:
+    if unsupported or errors >= 3 or loop_fired:
         lines.append("verdict: THRASHED - do not accept a PASS from this run without fresh evidence")
     elif errors:
-        lines.append("verdict: %d tool error(s) - check what they were" % errors)
+        lines.append("verdict: %d failed call(s) - check what they were" % errors)
     else:
         lines.append("verdict: clean tool run")
     return "\n".join(lines)

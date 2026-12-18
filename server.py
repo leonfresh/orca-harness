@@ -1400,6 +1400,12 @@ class App:
         self.compact_at = int(os.environ.get("ORCH_COMPACT_AT", "45000") or 0)
         self.thread_tokens = 0
         self.compacted_from = 0
+        # Consecutive failed builder steps on the current director thread (2026-12-16):
+        # the director kept re-sending one-correction briefs after task 72172 FAILed four
+        # times on the same firechess test. A streak turns into a harness notice that
+        # tells it to let the Worker fix-recheck in a loop instead of repeating itself.
+        self.builder_fail_streak = 0
+        self.builder_fail_thread = ""
         self._threads: list[threading.Thread] = []
         saved_model = state_load().get("model")
         self.profile_model = saved_model or self.profile_data.get("model") or model
@@ -2301,13 +2307,21 @@ class App:
         if live or not thread:
             return
         shots = [str(p) for p in (result.get("shots") or [])]
+        failed = self._builder_report_failed(result)
+        with self.lock:
+            same_thread = bool(thread) and thread == self.builder_fail_thread
+            streak = ((self.builder_fail_streak + 1) if same_thread else 1) if failed else 0
         try:
-            self.start_job(self._result_turn(result, shots), kind="resume", thread_id=thread,
+            self.start_job(self._result_turn(result, shots, fail_streak=streak),
+                           kind="resume", thread_id=thread,
                            builder_terminal=self.builder_terminal,
                            gate_shots=shots or None)
         except Exception as exc:
             log(f"builder result turn not started yet: {exc}")
             return
+        with self.lock:
+            self.builder_fail_thread = thread or ""
+            self.builder_fail_streak = streak
         try:
             with open(marker, "w", encoding="utf-8") as fh:
                 fh.write(str(finished))
@@ -2369,7 +2383,37 @@ class App:
                 pass
         return out
 
-    def _result_turn(self, result: dict, shots: list[str]) -> str:
+    @staticmethod
+    def _builder_report_failed(result: dict) -> bool:
+        """True when the builder step did not pass: nonzero exit, a FAIL/BLOCKED verdict
+        on the report's first line, or a THRASHED trace."""
+        try:
+            if int(result.get("rc") or 0) != 0:
+                return True
+        except (TypeError, ValueError):
+            return True
+        report = str(result.get("report") or "").strip()
+        trace = str(result.get("trace") or "").upper()
+        if "VERDICT: THRASHED" in trace:
+            return True
+        first = ""
+        for line in report.splitlines():
+            if line.strip():
+                first = line.strip().lstrip("*# ").upper()
+                break
+        if not first:
+            return False
+        # A plain PASS line is not a failure even when it quotes counts like "0 fail";
+        # PASS/FAIL verdicts, FAIL/BLOCKED lines and "PASS: not yet" are failures.
+        if first.startswith("PASS") and not first.startswith("PASS/FAIL"):
+            return "NOT YET" in first
+        if re.search(r"\b(FAIL|BLOCKED)\b", first) or "NOT YET" in first:
+            return True
+        if first.startswith("PASS/FAIL"):
+            return True
+        return "DONE" not in first
+
+    def _result_turn(self, result: dict, shots: list[str], fail_streak: int = 0) -> str:
         report = str(result.get("report") or "").strip() or "(no report was written)"
         trace = str(result.get("trace") or "").strip() or "(no trace)"
         sid = str(result.get("session") or "") or "?"
@@ -2403,12 +2447,33 @@ class App:
                    "yourself, still open the shots.")
         ctx_line = format_worker_context(result)
         ctx_block = ("\n\n" + ctx_line) if ctx_line else ""
+        notice = ""
+        if fail_streak >= 2:
+            notice = (
+                "\n\n(Harness notice: this check has now failed %d builder steps in a row on "
+                "this thread. Do NOT send another brief that caps the Worker at one "
+                "correction or repeats the previous brief; that is the loop to avoid. Write "
+                "ONE self-contained task that gives the exact failing command and output, "
+                "tells the Worker to read the exact file and assertion, fix the cause and "
+                "re-run the check in a loop of up to 3 fix-and-recheck cycles inside that "
+                "same task until it passes (rewrite the file whole with write_file if an "
+                "earlier edit damaged it). If it still fails after that, stop and report the "
+                "blocker to Leon with the actual output instead of starting another step. "
+                "Worker tools are only exec_command, write_stdin and write_file - never ask "
+                "for read_exact, read_file, exec or apply_patch.)" % fail_streak)
+        elif fail_streak == 1:
+            notice = (
+                "\n\n(Harness note: the step failed. In the next task give the Worker the "
+                "exact failing command and output and let it fix and re-check until the "
+                "check passes, up to 3 cycles in the same task. Worker tools are only "
+                "exec_command, write_stdin and write_file - never ask for read_exact, "
+                "read_file, exec or apply_patch.)")
         return (
             "Builder step finished (exit %s \u00b7 session %s \u00b7 %s \u00b7 task %s).%s\n\n"
             "Report:\n%s\n\nTrace:\n%s\n\nShots:\n%s%s\n\n"
             "This is the builder's answer to the step you started. If the step is visual, %s"
             % (result.get("rc"), sid, resumed, result.get("task") or "?", ctx_block,
-               report, trace, shot_lines, eyes, ask))
+               report, trace, shot_lines, eyes, ask) + notice)
     def start_job(self, brief: str, attachments=None, kind: str = "job",
                   thread_id: str | None = None, builder_terminal: bool = True,
                   gate_exempt: bool = False, gate_shots: list[str] | None = None) -> Job:
@@ -2686,6 +2751,8 @@ class App:
             self.worker_pos = 0
             self.worker_pending = ""
             self.report_sig = None
+            self.builder_fail_streak = 0
+            self.builder_fail_thread = ""
         HUB.publish({"type": "worker", "reset": True, "text": ""})
         HUB.publish({"type": "report", "text": ""})
         return {"ok": True}

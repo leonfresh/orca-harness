@@ -225,6 +225,41 @@ line = server.format_worker_context({"context": {"used": 59876, "window": 155648
 check("worker context line formats used/window and step",
       line == "Worker context: 60k / 156k \u00b7 step 7")
 
+# ------------------------------------------------ repeated builder failure guard
+repair = server.director_savings_instructions({"localRepair": True})
+check("localRepair lets the Worker loop fix-and-recheck instead of one correction",
+      "3 cycles" in repair and "at most one targeted correction" not in repair.lower()
+      and "one correction" not in repair.lower())
+check("failure verdict reads rc and the report's first line",
+      server.App._builder_report_failed({"rc": 1, "report": "**PASS**"})
+      and server.App._builder_report_failed({"rc": 0, "report": "**FAIL**\n- x"})
+      and server.App._builder_report_failed({"rc": 0, "report": "FAIL - 0 pass 2 fail"})
+      and server.App._builder_report_failed({"rc": 0, "report": "PASS: not yet; fixture failure"})
+      and server.App._builder_report_failed(
+          {"rc": 0, "report": "**PASS**", "trace": "verdict: THRASHED"})
+      and not server.App._builder_report_failed(
+          {"rc": 0, "report": "**PASS** - 9 pass, 0 fail, no failures"})
+      and not server.App._builder_report_failed({"rc": 0, "report": "Done. All good."}))
+with tempfile.TemporaryDirectory() as tmp:
+    ws = os.path.join(tmp, "ws")
+    os.makedirs(ws)
+    profile_file = os.path.join(tmp, "test.config.toml")
+    with open(profile_file, "w", encoding="utf-8") as fh:
+        fh.write('developer_instructions = """test profile"""\n')
+    app = server.App(workspace=ws, profile="test", model="gpt-test", port=4399,
+                     profile_file=profile_file)
+    turn_ok = app._result_turn({"rc": 0, "report": "**PASS** - ok"}, [])
+    check("a passing step adds no failure notice", "Harness notice" not in turn_ok
+          and "Harness note" not in turn_ok)
+    turn_one = app._result_turn({"rc": 1, "report": "**FAIL** - x"}, [], fail_streak=1)
+    check("first failure asks for a fix-and-recheck loop without forbidden tools",
+          "up to 3 cycles" in turn_one and "never ask for read_exact" in turn_one)
+    turn_two = app._result_turn({"rc": 1, "report": "**FAIL** - x"}, [], fail_streak=2)
+    check("repeated failure notice names the loop and the stop rule",
+          "failed 2 builder steps in a row" in turn_two
+          and "Do NOT send another brief" in turn_two
+          and "report the blocker to Leon" in turn_two)
+
 failed = [name for name, ok in checks if not ok]
 print("%d/%d checks passed" % (len(checks) - len(failed), len(checks)))
 if failed:

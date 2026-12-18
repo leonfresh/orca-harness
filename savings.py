@@ -153,10 +153,13 @@ def director_savings_instructions(savings: dict) -> str:
     if savings.get("localRepair"):
         parts.append(
             "\n## Local repair\n\n"
-            "When a builder step fails verification, instruct the builder to attempt at most "
-            "one targeted correction and recheck within the authorized task scope before "
-            "reporting. Do not automatically relaunch jobs or change permissions. Never "
-            "override safety, required review, or user instructions."
+            "When a builder step fails verification, give the Worker the exact failing "
+            "command and output and tell it to fix the cause and re-run the check itself, "
+            "repeating fix-and-recheck for up to 3 cycles inside the same task until the "
+            "check passes or the failure is clearly outside the task scope. Allow it to "
+            "rewrite a damaged file whole with write_file when an edit went wrong. Do not "
+            "cap a step at a single correction. Do not automatically relaunch jobs or change "
+            "permissions. Never override safety, required review, or user instructions."
         )
 
     return "".join(parts)
