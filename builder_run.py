@@ -86,6 +86,12 @@ LOOP_GUARD_STREAK = int(os.environ.get("ORCH_LOOP_STREAK") or 12)
 LOOP_GUARD_COOLDOWN = float(os.environ.get("ORCH_LOOP_COOLDOWN") or 20.0)
 LOOP_GUARD_WINDOW = int(os.environ.get("ORCH_LOOP_WINDOW") or 8)
 LOOP_GUARD_STUCK = int(os.environ.get("ORCH_LOOP_STUCK") or 6)
+# 2026-12-18 20:40 (job 204031): the console steer cannot interrupt a running turn in the
+# Codex TUI - the guard fired 8 times ("steered"), the text never reached the rollout,
+# and the Worker reran the same failing ffmpeg check 38 times. After this many hits on
+# the SAME loop the watcher now force-stops the Worker and ends the step as blocked, so
+# the director gets an honest report instead of waiting for a loop that never ends.
+LOOP_GUARD_STOP_HITS = int(os.environ.get("ORCH_LOOP_STOP_HITS") or 2)
 
 
 # --------------------------------------------------------------------- helpers
@@ -1003,7 +1009,8 @@ class LoopGuard:
                         "same result every time (success included). Stop repeating it - read "
                         "the output you already have, change method (write_file or run_python), "
                         "or stop and report the blocker." % (name, hit[1]))
-        return {"kind": hit[0], "count": hit[1], "tool": name, "text": text}
+        return {"kind": hit[0], "count": hit[1], "tool": name, "text": text,
+                "loop": (name if hit[0] == "streak" else "%s|%s" % (hit[0], args))}
 
 
 def _steer_into_tab(pid: int, text: str, workdir: str) -> int:
@@ -1077,6 +1084,61 @@ def _fire_loop_guard(workdir: str, log: str, hit: dict) -> bool:
     return bool(written)
 
 
+def _kill_worker_tree(workdir: str) -> int:
+    """Force-stop the Worker TUI and its codex child. Only node.exe/codex.exe processes
+    whose command line names the builder profile are touched; the tab dispatcher and the
+    watcher are left alone."""
+    if os.name != "nt":
+        return 0
+    ps = ("Get-CimInstance Win32_Process | Where-Object { ($_.Name -eq 'node.exe' -or "
+          "$_.Name -eq 'codex.exe') -and $_.CommandLine -like '*%s*' } | "
+          "ForEach-Object { $_.ProcessId }" % BUILDER_PROFILE)
+    killed = 0
+    try:
+        res = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                             capture_output=True, text=True, timeout=20)
+        pids = [tok for tok in (res.stdout or "").split() if tok.isdigit()]
+    except Exception:
+        pids = []
+    for pid in pids:
+        try:
+            r = subprocess.run(["taskkill", "/F", "/T", "/PID", pid],
+                               capture_output=True, timeout=15)
+            if r.returncode == 0:
+                killed += 1
+        except Exception:
+            pass
+    return killed
+
+
+def _loop_guard_stop(workdir: str, log: str, hit: dict, hits: int, rollout: str | None,
+                     task: str, resume: str, since: float,
+                     trace_scope: tuple | None) -> None:
+    """The steer was ignored: stop the Worker and end the step with an honest blocked
+    report so the director can re-plan (2026-12-18 job 204031: 8 steers, 38 repeats)."""
+    kind = hit.get("kind") or "loop"
+    count = hit.get("count") or "?"
+    tool = hit.get("tool") or "?"
+    message = ("BUILDER STEP STOPPED BY THE LOOP GUARD: the Worker repeated the same %s call "
+               "%s times (%s) and did not change course after %d steer attempt(s). The Worker "
+               "was force-stopped, so there is NO report for this step and it is unverified. "
+               "Do not send the same instruction again: write a different, smaller task that "
+               "names what kept failing and a different approach." % (tool, count, kind, hits))
+    killed = _kill_worker_tree(workdir)
+    _append(log, "\n--- loop guard stopped the worker (%s x%s on %s), %d process(es) "
+                 "terminated ---\n%s\n" % (kind, count, tool, killed, message))
+    try:
+        path = os.path.join(orch_dir(workdir), "loop-guard.json")
+        rec = read_json(path)
+        rec["stopped"] = True
+        rec["stopped_at"] = round(time.time(), 3)
+        rec["killed"] = killed
+        write_json(path, rec)
+    except OSError:
+        pass
+    finish_watch(workdir, task, resume, rollout, message, 1, since, trace_scope)
+
+
 def watch_loop(workdir: str, task: str, resume: str, since: float) -> int:
     report = os.path.join(orch_dir(workdir), "builder-report.md")
     log = os.path.join(orch_dir(workdir), "builder.log")
@@ -1104,6 +1166,7 @@ def watch_loop(workdir: str, task: str, resume: str, since: float) -> int:
     last_message = ""
     deadline = time.time() + RUN_CAP
     guard = LoopGuard() if LOOP_GUARD_ON else None
+    guard_seen = {}
     while time.time() < deadline:
         if rollout is None:
             rollout = find_rollout(root, since, workdir, resume)
@@ -1165,7 +1228,13 @@ def watch_loop(workdir: str, task: str, resume: str, since: float) -> int:
             if rendered:
                 _append(log, "".join(rendered))
             for hit in guard_hits:
+                lid = hit.get("loop") or (hit.get("kind"), hit.get("tool"))
+                guard_seen[lid] = guard_seen.get(lid, 0) + 1
                 _fire_loop_guard(workdir, log, hit)
+                if guard_seen[lid] >= LOOP_GUARD_STOP_HITS:
+                    _loop_guard_stop(workdir, log, hit, guard_seen[lid], rollout,
+                                     task, resume, since, trace_scope)
+                    return 1
         if os.path.exists(done_path(workdir)):
             finish_watch(workdir, task, resume, rollout, last_message, 0, since, trace_scope)
             return 0
@@ -1483,10 +1552,12 @@ def trace_text(rollout: str | None, resume: bool, savings: dict | None = None,
         if count > 1:
             lines.append("repeated %dx: %s" % (count, " ".join(args.split())[:120]))
     if loop_fired:
+        state = "steered" if loop_guard.get("injected") else "console inject failed"
+        if loop_guard.get("stopped"):
+            state += ", Worker stopped"
         lines.append("loop guard: fired %d time(s); last %s x%s on %s (%s)" % (
             loop_fired, loop_guard.get("kind") or "?", loop_guard.get("count") or "?",
-            loop_guard.get("tool") or "?",
-            "steered" if loop_guard.get("injected") else "console inject failed"))
+            loop_guard.get("tool") or "?", state))
     if check_errors:
         lines.append("check status: %s" % (
             "the last check/test command FAILED and no later check passed"

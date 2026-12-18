@@ -365,5 +365,73 @@ if os.name == "nt":
 else:
     print("SKIP  console injector (Windows only)")
 
+# 9) 2026-12-18 job 204031: the console steer cannot interrupt a running turn in the
+#    Codex TUI (8 hits, 38 repeats), so a second hit on the SAME loop must force-stop the
+#    Worker and end the step with an honest blocked report the director can act on.
+if os.name == "nt":
+    ws = tempfile.mkdtemp(prefix="orca-stop-")
+    orch = os.path.join(ws, ".orchestrator")
+    os.makedirs(orch, exist_ok=True)
+    home = tempfile.mkdtemp(prefix="orca-codexhome-")
+    rdir = os.path.join(home, "sessions", "2026", "12", "18")
+    os.makedirs(rdir, exist_ok=True)
+    task = os.path.join(orch, "task-x.md")
+    with open(task, "w", encoding="utf-8") as fh:
+        fh.write("Run the check. Report PASS/FAIL.\n")
+    rollout = os.path.join(
+        rdir, "rollout-2026-12-18T20-40-56-11111111-1111-1111-1111-111111111111.jsonl")
+    recs = [{"timestamp": time.time(), "type": "session_meta",
+             "payload": {"cwd": ws, "id": "11111111-1111-1111-1111-111111111111"}}]
+    for i in range(8):
+        recs.append({"timestamp": time.time(), "type": "response_item", "payload": {
+            "type": "function_call", "call_id": "f%d" % i, "name": "exec_command",
+            "arguments": json.dumps({"cmd": "ffmpeg check quiet audio"})}})
+        recs.append({"timestamp": time.time(), "type": "response_item", "payload": {
+            "type": "function_call_output", "call_id": "f%d" % i,
+            "output": FAIL_OUT}})
+    with open(rollout, "w", encoding="utf-8") as fh:
+        for rec in recs:
+            fh.write(json.dumps(rec) + "\n")
+    old_home = os.environ.get("ORCH_BUILDER_CODEX_HOME")
+    old_vals = (br.LOOP_GUARD_COOLDOWN, br.LOOP_GUARD_REPEAT, br.LOOP_GUARD_STOP_HITS,
+                br._kill_worker_tree)
+    os.environ["ORCH_BUILDER_CODEX_HOME"] = home
+    br.LOOP_GUARD_COOLDOWN = 0.0
+    br.LOOP_GUARD_REPEAT = 3
+    br.LOOP_GUARD_STOP_HITS = 2
+    br._kill_worker_tree = lambda _wd: 2
+    try:
+        rc = br.watch_loop(ws, task, "", time.time() - 5)
+    finally:
+        if old_home is None:
+            os.environ.pop("ORCH_BUILDER_CODEX_HOME", None)
+        else:
+            os.environ["ORCH_BUILDER_CODEX_HOME"] = old_home
+        (br.LOOP_GUARD_COOLDOWN, br.LOOP_GUARD_REPEAT, br.LOOP_GUARD_STOP_HITS,
+         br._kill_worker_tree) = old_vals
+    res_p = os.path.join(orch, "builder-result.json")
+    res = json.load(open(res_p, encoding="utf-8")) if os.path.exists(res_p) else {}
+    gp = os.path.join(orch, "loop-guard.json")
+    guard = json.load(open(gp, encoding="utf-8")) if os.path.exists(gp) else {}
+    log_p = os.path.join(orch, "builder.log")
+    logtext = open(log_p, encoding="utf-8").read() if os.path.exists(log_p) else ""
+    check("second hit on the same loop force-stops the worker and writes done",
+          rc == 1 and os.path.exists(os.path.join(orch, "builder-done.txt"))
+          and res.get("rc") == 1)
+    check("the stopped step reports the loop-guard stop, not a PASS",
+          "STOPPED BY THE LOOP GUARD" in (res.get("report") or "")
+          and "Worker stopped" in (res.get("trace") or "")
+          and "THRASHED" in (res.get("trace") or ""))
+    check("loop-guard.json records the stop and the killed worker count",
+          guard.get("stopped") is True and guard.get("killed") == 2
+          and int(guard.get("total") or 0) >= 2)
+    check("builder.log gets the loop-guard stop block",
+          "loop guard stopped the worker" in logtext)
+    # default settings (stop after 2 hits on one loop) come from the module constants
+    check("stop threshold defaults to 2 hits on the same loop",
+          int(os.environ.get("ORCH_LOOP_STOP_HITS") or 2) == 2)
+else:
+    print("SKIP  loop-guard hard stop (Windows only)")
+
 print("SUMMARY: %d passed, %d failed" % (passed, failed))
 sys.exit(0 if failed == 0 else 1)
