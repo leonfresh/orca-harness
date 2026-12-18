@@ -32,6 +32,7 @@ APP_FILES = [
     "server.py",
     "builder_run.py",
     "savings.py",
+    "workflows.py",
     "mimo_tts.py",
     "builder-run.cmd",
     "brand.css",
@@ -40,7 +41,7 @@ APP_FILES = [
     "orca.ico",
     "README.md",
 ]
-APP_DIRS = ["static", "docs/images"]
+APP_DIRS = ["static", "docs/images", "workflows"]
 
 LAUNCHER = r"""@echo off
 setlocal

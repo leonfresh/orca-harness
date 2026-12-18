@@ -272,6 +272,8 @@ Slash commands in the composer: `/status /sessions /skills /mcp /models /compact
 | `POST /api/native/compact` | compact the current thread |
 | `POST /api/native/model` | model for subsequent turns |
 | `GET /api/jobs`, `GET /api/jobs/<id>` | harness run history |
+| `GET /api/workflows` | visible workflows + active id |
+| `POST /api/workflows` | `{"id":"<id>"}` select a workflow (empty = Standard) |
 | `GET /ws/<path>` | workspace files (dotfiles/secrets blocked) |
 
 ## Notes
@@ -364,3 +366,23 @@ In **Settings → Savings**, hover over, focus or tap an **i** for examples and 
 Task templates, local planning and local repair guide the models through instructions. Local repair does not automatically restart a failed job.
 
 **Restart required:** If the server is running an older build without the `/api/savings` endpoint, restart it once to enable the API. The UI will show a hint if the endpoint returns 404.
+
+## Workflows
+
+A workflow is a short playbook appended to the Orchestrator's instructions for the kind of work being done — for example the AI video pipeline (MiniMax H3 DWD UltraFrame at 720p on the 3090 + 5080, upscale afterwards). Pick one in **Settings → Workflow**; a change applies from the next turn, and the active workflow shows as a chip beside the model in the top bar. **Standard** adds nothing.
+
+Each workflow is a Markdown file in `workflows/*.md` with a small front-matter header:
+
+```
+---
+title: H3 video, 720p two-card farm
+description: One line shown in the Workflow picker
+owner: leonf
+---
+...instructions...
+```
+
+- The workflow id is the filename stem (`h3-video-720p`). Files without a `title:` header (such as a README) are ignored.
+- `owner:` makes a workflow personal: it is listed and loaded only when the harness runs as that operating-system user (lowercased; `ORCH_OWNER` overrides it, comma-separated allows several). A personal workflow can therefore be committed to the public repo and stays hidden for everyone else. Without `owner:` the workflow is offered to every user.
+- The selection is saved in `state.json` under `workflow`. A workflow that is deleted or hidden is ignored and the Orchestrator falls back to Standard.
+- Files in this repo: `workflows/h3-video-720p.md` (personal, `owner: leonf`) — the MiniMax H3 + DWD UltraFrame 720p two-card video workflow.

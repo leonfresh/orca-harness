@@ -40,6 +40,10 @@ from savings import (
     director_savings_instructions, compact_report_text, dedup_shots_for_director,
     build_repo_map, savings_defaults, savings_high, SAVINGS_KEYS,
 )
+from workflows import (
+    list_workflows, get_workflow, public_workflow, active_workflow,
+    director_workflow_instructions, WORKFLOW_STATE_KEY,
+)
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(ROOT, "static")
@@ -952,6 +956,29 @@ def savings_choice_save(data: dict | None) -> dict:
     return load_savings(st)
 
 
+def workflows_payload() -> dict:
+    """Workflows visible to this user and the active id (Settings > Workflow)."""
+    st = state_load()
+    items = list_workflows()
+    wf = active_workflow(state=st)
+    return {"workflows": [public_workflow(w) for w in items],
+            "active": wf["id"] if wf else ""}
+
+
+def workflow_choice_save(workflow_id: str) -> dict:
+    """Validate and store the chosen workflow id ('' = Standard)."""
+    wf_id = str(workflow_id or "").strip()
+    if wf_id and not get_workflow(wf_id):
+        raise ValueError("unknown workflow")
+    st = state_load()
+    if wf_id:
+        st[WORKFLOW_STATE_KEY] = wf_id
+    else:
+        st.pop(WORKFLOW_STATE_KEY, None)
+    state_save(st)
+    return workflows_payload()
+
+
 
 def is_secret_path(rel: str) -> bool:
     parts = [p for p in rel.replace("\\", "/").split("/") if p]
@@ -1817,10 +1844,16 @@ class App:
             "to page through a large file in repeated chunks: name the function or line range, "
             "and use `rg -n` to locate symbols first.\n")
         # Append savings-based instructions if any flags are on
-        _sav = load_savings(state_load())
+        _st = state_load()
+        _sav = load_savings(_st)
         _sav_text = director_savings_instructions(_sav)
         if _sav_text:
             text += _sav_text
+        # The selected workflow (Settings > Workflow) is a playbook for the current kind
+        # of work. Personal workflows only load when this is their owner's machine.
+        _wf_text = director_workflow_instructions(state=_st)
+        if _wf_text:
+            text += _wf_text
 
         return text
 
@@ -3921,6 +3954,7 @@ class App:
             "workspace": ws,
             "profile": self.profile,
             "model": self.profile_model,
+            "workflow": public_workflow(active_workflow(state=state_load())),
             "context_window": job_window,
             "metrics": self.metrics,
             "limits": self.limits,
@@ -4163,6 +4197,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"vision": vision_choice() or None})
         if path == "/api/savings":
             return self._json(200, {"savings": savings_choice()})
+        if path == "/api/workflows":
+            return self._json(200, workflows_payload())
         if path == "/api/update/check":
             refresh = (query.get("refresh") or ["0"])[0] in ("1", "true", "on")
             return self._json(200, check_for_update(force=refresh))
@@ -4317,6 +4353,13 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 return self._json(400, {"error": str(exc)})
             return self._json(200, {"savings": updated})
+        if path == "/api/workflows":
+            data = self._read_json()
+            try:
+                payload = workflow_choice_save(str(data.get("id") or ""))
+            except ValueError as exc:
+                return self._json(400, {"error": str(exc)})
+            return self._json(200, payload)
         if path == "/api/update/apply":
             global _RESTART_REQUESTED
             if not self._local_guard():

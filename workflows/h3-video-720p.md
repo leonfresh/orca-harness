@@ -1,0 +1,23 @@
+---
+title: H3 video, 720p two-card farm
+description: AI video shots with MiniMax H3 DWD UltraFrame at 720p on the 3090 + 5080 in parallel, upscaled to 1080p afterwards.
+owner: leonf
+---
+## AI video workflow (MiniMax H3 + DWD UltraFrame, 720p master)
+
+Use this workflow whenever the brief asks for an AI-generated video clip, shot or short film.
+
+**Recipe**
+- MiniMax H3 Ref2VA int8 ConvRot + DWD UltraFrame adapter (`DWD_Ultraframe.safetensors`), DWD mode **2+1 Fast (3 steps)**, resolution preset **RTX 3090 / 24GB Fast 720p (1280x704 <- 640x352)**, 124 frames = 5.17 s at 24 fps (`snap_valid_frames` on; other lengths: 73 = 3.0 s, 192 = 8.0 s, 243 = 10.1 s).
+- Render every shot at 720p; upscale accepted shots to 1080p afterwards (RealESRGAN x2, then downscale to 1920x1080; ffmpeg lanczos only when speed matters). Render native 1080p only for a hero shot whose upscale looks soft: preset "RTX 3090 / 24GB Landscape 1080p", about 82 s on the 5080 and 99 s on the 3090 per clip.
+- Two clips at once, one per card: the RTX 5080 ComfyUI at `http://127.0.0.1:8188` and the RTX 3090 ComfyUI at `http://127.0.0.1:8190` (a second ComfyUI instance on the same box; if 8190 does not answer, the Worker starts it on the 3090 box with `C:\mira-scratch\bench\run-comfy-3090-bench.cmd` and brings the tunnel up). Warm timing when both run together: about 35 s (5080) and 41 s (3090) per 5.17 s 720p clip.
+- No other GPU work on the 3090 box while rendering (never start HyperQwen there); the Worker is Qwen4 on the 3080 box. A new prompt costs about 10-15 s extra to load the 15 GB text encoder, so batch the shots into one script run.
+
+**How the Worker runs a batch**
+- Existing driver scripts in `C:\Users\leonf\ai-os\experiments\h3-5080\`: `dwd_bench.py --base <url> --label <name> --preset "RTX 3090 / 24GB Fast 720p" --seed <n> --prefix <prefix>` (one job; `--low W H --high W H` for a custom size) and `dwd_parallel.py` (two jobs at once, one per card). Edit its JOBS / prompt / seed or copy the script per shot. The graph template is `C:\Users\leonf\ai-os\drafts\h3-compare\wf_dwd_3090.json`; the prompt lives in nodes "10" and "11".
+- Facts and timings: `C:\Users\leonf\ai-os\experiments\h3-5080\README.md`. Clips land in `C:\Users\leonf\ai-os\uploads\`; report each path.
+
+**Accept a step only after**
+- `ffprobe`: 1280x704, 124 frames, 5.17 s, audio stream present.
+- One frame per clip was looked at and judged.
+- Speech quirk: DWD sometimes improvises a short opening phrase ("Hi, I'm ...") before the scripted line. If the line must be exact, retry with another seed or use base H3 for that shot (pika 8-step, 1024x576, about 96 s on the 5080).

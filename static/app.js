@@ -33,7 +33,9 @@ const els = {
   setupNext: $("setupNext"), setupBack: $("setupBack"), setupSkip: $("setupSkip"),
   setupClose: $("setupClose"), setupMsg: $("setupMsg"), openSetup: $("openSetup"),
   setModel: $("setModel"), setModelApply: $("setModelApply"), setModelCustom: $("setModelCustom"),
-  setModelMsg: $("setModelMsg"), setSkins: $("setSkins"), setFlow: $("setFlow"), setLocalUrl: $("setLocalUrl"),
+  setModelMsg: $("setModelMsg"), setWorkflow: $("setWorkflow"), setWorkflowApply: $("setWorkflowApply"),
+  setWorkflowMsg: $("setWorkflowMsg"), workflowChip: $("workflowChip"),
+  setSkins: $("setSkins"), setFlow: $("setFlow"), setLocalUrl: $("setLocalUrl"),
   setLocalProbe: $("setLocalProbe"), setLocalList: $("setLocalList"),
   setLocalNetwork: $("setLocalNetwork"), setLocalSaved: $("setLocalSaved"),
   setVisionList: $("setVisionList"), setVisionSaved: $("setVisionSaved"),
@@ -2696,6 +2698,14 @@ async function fetchState() {
     const st = await res.json();
     els.workspace.value = st.workspace || "";
     els.modelChip.textContent = st.model || st.profile || "codex";
+    if (els.workflowChip) {
+      const wf = st.workflow || null;
+      els.workflowChip.hidden = !wf;
+      els.workflowChip.textContent = wf ? wf.title : "";
+      els.workflowChip.title = wf
+        ? `Active workflow: ${wf.title}${wf.description ? "\n" + wf.description : ""}`
+        : "";
+    }
     if (els.flowDirModel) els.flowDirModel.textContent = String(st.model || "astra").replace(/^gpt-/, "") || "astra";
     ui.contextWindow = st.context_window || 60000;
     updateWin();
@@ -3095,6 +3105,64 @@ function applyBuilderTerminal(on, persist = true) {
   if (els.setBuilderTerminal) els.setBuilderTerminal.checked = on;
 }
 
+/* Workflows (Settings > Workflow): a named playbook added to the Orchestrator's instructions. */
+let workflowsData = [];
+
+function showWorkflowDesc() {
+  if (!els.setWorkflowMsg) return;
+  const id = els.setWorkflow ? els.setWorkflow.value : "";
+  const wf = workflowsData.find((w) => w.id === id);
+  els.setWorkflowMsg.textContent = wf
+    ? (wf.description || "")
+    : "Standard: the Orchestrator runs its normal instructions with no workflow added.";
+}
+
+async function loadWorkflows() {
+  if (!els.setWorkflow) return;
+  try {
+    const res = await fetch("/api/workflows", { cache: "no-store" });
+    if (!res.ok) { els.setWorkflowMsg.textContent = "Could not load workflows."; return; }
+    const data = await res.json();
+    workflowsData = data.workflows || [];
+    const active = data.active || "";
+    els.setWorkflow.innerHTML = '<option value="">Standard (no workflow)</option>' +
+      workflowsData.map((w) =>
+        `<option value="${escapeHtml(w.id)}">${escapeHtml(w.title)}${w.personal ? " · personal" : ""}</option>`
+      ).join("");
+    els.setWorkflow.value = active;
+    showWorkflowDesc();
+  } catch (err) {
+    els.setWorkflowMsg.textContent = "Could not reach the workflows API.";
+  }
+}
+
+async function applyWorkflow() {
+  if (!els.setWorkflow) return;
+  const id = els.setWorkflow.value;
+  els.setWorkflowApply.disabled = true;
+  try {
+    const res = await fetch("/api/workflows", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "could not save the workflow");
+    workflowsData = data.workflows || [];
+    els.setWorkflow.value = data.active || "";
+    const wf = workflowsData.find((w) => w.id === data.active);
+    els.setWorkflowMsg.textContent = data.active
+      ? `Workflow set to ${wf ? wf.title : data.active} — applies from the next turn.`
+      : "Workflow set to Standard — applies from the next turn.";
+    addLine("raw", data.active ? `Workflow → ${wf ? wf.title : data.active}` : "Workflow → Standard");
+    fetchState();
+  } catch (err) {
+    els.setWorkflowMsg.textContent = String(err);
+  } finally {
+    els.setWorkflowApply.disabled = false;
+  }
+}
+
 async function loadSettingsModels() {
   if (!els.setModel) return;
   const current = (ui.job && ui.job.model) || els.modelChip.textContent.trim();
@@ -3363,6 +3431,7 @@ function openSettings() {
   els.historyPanel.classList.remove("open");
   els.settingsPanel.classList.add("open");
   loadSettingsModels();
+  loadWorkflows();
   showBuilderChoice();
   showVisionChoice();
   detectLocalModels();
@@ -4043,6 +4112,8 @@ if (els.setBuilderTerminal) els.setBuilderTerminal.addEventListener("change",
   () => applyBuilderTerminal(!!els.setBuilderTerminal.checked));
 els.setModel.addEventListener("change", () => { els.setModelCustom.value = els.setModel.value; });
 els.setModelApply.addEventListener("click", applyDirectorModel);
+if (els.setWorkflow) els.setWorkflow.addEventListener("change", showWorkflowDesc);
+if (els.setWorkflowApply) els.setWorkflowApply.addEventListener("click", applyWorkflow);
 els.setModelCustom.addEventListener("keydown", (e) => {
   if (e.key === "Enter") { e.preventDefault(); applyDirectorModel(); }
 });

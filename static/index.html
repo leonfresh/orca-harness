@@ -26,6 +26,7 @@
 
   <div class="meta">
     <span class="chip" id="modelChip">gpt-6.3-astra</span>
+    <span class="chip" id="workflowChip" hidden></span>
     <span class="pill idle" id="statusPill">idle</span>
     <span class="timer" id="timer"></span>
   </div>
@@ -316,6 +317,15 @@
       </div>
       <input id="setModelCustom" placeholder="or type a model id, e.g. gpt-6.3-astra" spellcheck="false" autocomplete="off">
       <p class="hint" id="setModelMsg"></p>
+    </section>
+    <section class="set-sec">
+      <h4>Workflow</h4>
+      <p class="hint">A playbook added to the Orchestrator's instructions for the kind of work you are doing (Standard adds nothing). Applies from the next turn. Personal workflows are listed only for their owner.</p>
+      <div class="set-row">
+        <select id="setWorkflow" title="Workflow"></select>
+        <button id="setWorkflowApply" class="primary small" type="button">use</button>
+      </div>
+      <p class="hint" id="setWorkflowMsg"></p>
     </section>
     <section class="set-sec">
       <h4>Skin</h4>
